@@ -10,7 +10,7 @@ agents (Claude Code, Codex, Antigravity) work on the same boards.
 - **Bugs and tasks** have a status (open / fixed / won't fix, to do / doing / done), severity,
   assignee and due date. The **List** view shows them as a table you can filter and edit.
 - **Templates:** Game Design Document, Bug bash, Sprint tasks.
-- **AI agents** read and edit boards through [Agent Tools](https://github.com/OxygenButBeta/vice-agent-tools):
+- **AI agents** read and edit boards through [Agent Tools](https://github.com/Heavyworks-Games/vice-agent-tools):
   every change they make shows on a card next to their terminal with **Undo AI changes**, and the
   cards they touched are marked until you look at them.
 - **Plain files in your project:** each board is a [JSON Canvas](https://jsoncanvas.org) file in
