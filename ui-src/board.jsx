@@ -1,0 +1,461 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ReactFlow, Background, BackgroundVariant, Controls, MiniMap, ConnectionMode, MarkerType, SelectionMode, useReactFlow } from '@xyflow/react';
+import { BoardCtx, nodeTypes, kindOf, colorCss } from './nodes.jsx';
+import { api, readImage, toast } from './api.js';
+
+const rid = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
+
+const inside = (n, g) => n.x >= g.x && n.y >= g.y && n.x + n.width <= g.x + g.width && n.y + n.height <= g.y + g.height;
+
+function childrenOf(nodes, group) {
+  return nodes.filter((n) => n.id !== group.id && inside(n, group));
+}
+
+function toRFNodes(nodes, selected) {
+  const groups = nodes.filter((n) => n.type === 'group');
+  const counts = new Map(groups.map((g) => [g.id, childrenOf(nodes, g).filter((n) => n.type !== 'group').length]));
+  return nodes.map((n) => ({
+    id: n.id,
+    type: n.type,
+    position: { x: n.x, y: n.y },
+    width: n.width,
+    height: n.height,
+    data: { node: n, count: counts.get(n.id) },
+    selected: selected.has(n.id),
+    zIndex: n.type === 'group' ? 0 : 10,
+  }));
+}
+
+/** Sides facing each other, for links saved without fromSide / toSide. */
+function facingSides(a, b) {
+  if (!a || !b) return [null, null];
+  const dx = b.x + b.width / 2 - (a.x + a.width / 2);
+  const dy = b.y + b.height / 2 - (a.y + a.height / 2);
+  if (Math.abs(dx) * 0.8 > Math.abs(dy)) return dx > 0 ? ['right', 'left'] : ['left', 'right'];
+  return dy > 0 ? ['bottom', 'top'] : ['top', 'bottom'];
+}
+
+function toRFEdges(edges, selected, nodes = []) {
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  return edges.map((e) => {
+    const [fs, ts] = facingSides(byId.get(e.fromNode), byId.get(e.toNode));
+    const color = colorCss(e.color);
+    const marker = (on) => (on ? { type: MarkerType.ArrowClosed, width: 18, height: 18, ...(color ? { color } : {}) } : undefined);
+    return {
+      id: e.id,
+      source: e.fromNode,
+      target: e.toNode,
+      sourceHandle: e.fromSide || fs,
+      targetHandle: e.toSide || ts,
+      label: e.label || undefined,
+      markerEnd: marker(e.toEnd !== 'none'),
+      markerStart: marker(e.fromEnd === 'arrow'),
+      selected: selected.has(e.id),
+      style: color ? { stroke: color } : undefined,
+      data: { edge: e },
+    };
+  });
+}
+
+export function Board({ ws, topic, data, ask, focusId, onFocused }) {
+  const rf = useReactFlow();
+  const wrap = useRef(null);
+  const [nodes, setNodes] = useState(() => toRFNodes(data.nodes, new Set()));
+  const [edges, setEdges] = useState(() => toRFEdges(data.edges, new Set(), data.nodes));
+  const [editingId, setEditingId] = useState(null);
+  const [colorMode, setColorMode] = useState(() => (document.documentElement.getAttribute('data-vice-theme') === 'light' ? 'light' : 'dark'));
+  const nodesRef = useRef(nodes);
+  nodesRef.current = nodes;
+  const edgesRef = useRef(edges);
+  edgesRef.current = edges;
+  const dataRef = useRef(data);
+  dataRef.current = data;
+  const dragRef = useRef(null); // { start: Map(id -> {x,y}), groups: [{ id, kids: [] }] }
+  const pending = useRef(null);
+  const typing = useRef(new Map()); // id -> { timer, text }
+  const createdEmpty = useRef(new Set()); // notes created by "add" that are still empty
+
+  // follow the Vice theme
+  useEffect(() => {
+    const mo = new MutationObserver(() => setColorMode(document.documentElement.getAttribute('data-vice-theme') === 'light' ? 'light' : 'dark'));
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-vice-theme'] });
+    return () => mo.disconnect();
+  }, []);
+
+  // server snapshots (our own ops echo back too); never yank nodes out from under a drag
+  const applySnapshot = useCallback((d) => {
+    const selN = new Set(nodesRef.current.filter((n) => n.selected).map((n) => n.id));
+    const selE = new Set(edgesRef.current.filter((e) => e.selected).map((e) => e.id));
+    setNodes(toRFNodes(d.nodes, selN));
+    setEdges(toRFEdges(d.edges, selE, d.nodes));
+  }, []);
+  useEffect(() => {
+    if (dragRef.current) pending.current = data;
+    else applySnapshot(data);
+  }, [data, applySnapshot]);
+
+  // reveal a card (from the list view or "show on board")
+  useEffect(() => {
+    if (!focusId) return;
+    const n = data.nodes.find((x) => x.id === focusId);
+    if (n) {
+      rf.setCenter(n.x + n.width / 2, n.y + n.height / 2, { zoom: Math.max(rf.getZoom(), 0.9), duration: 400 });
+      setNodes((nds) => nds.map((x) => ({ ...x, selected: x.id === focusId })));
+    }
+    onFocused();
+  }, [focusId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const send = useCallback((ops, opts = {}) => api('apply', ws.id, topic, ops, opts).catch(() => applySnapshot(dataRef.current)), [ws.id, topic, applySnapshot]);
+
+  const nodeById = (id) => dataRef.current.nodes.find((n) => n.id === id);
+
+  const flushTyping = (id) => {
+    const t = typing.current.get(id);
+    if (!t) return;
+    clearTimeout(t.timer);
+    typing.current.delete(id);
+    send([{ op: 'updateNode', id, patch: { text: t.text } }], { mergeKey: 'text:' + id, label: 'Edit text' });
+  };
+
+  const ctx = useMemo(
+    () => ({
+      workspaceId: ws.id,
+      editingId,
+      toolbarFor: null,
+      startEditing: (id) => {
+        const n = nodeById(id);
+        if (n && n.type === 'text') setEditingId(id);
+      },
+      stopEditing: (id) => {
+        flushTyping(id);
+        setEditingId((cur) => (cur === id ? null : cur));
+        const n = nodeById(id);
+        const t = typing.current.get(id);
+        const text = t ? t.text : n && n.text;
+        if (createdEmpty.current.has(id) && n && kindOf(n) === 'note' && !String(text || '').trim()) {
+          createdEmpty.current.delete(id);
+          send([{ op: 'removeNodes', ids: [id] }], { label: 'Remove empty note' });
+        }
+      },
+      typeText: (id, text) => {
+        createdEmpty.current.delete(id);
+        const t = typing.current.get(id) || {};
+        clearTimeout(t.timer);
+        typing.current.set(id, { text, timer: setTimeout(() => flushTyping(id), 300) });
+      },
+      setText: (id, text) => send([{ op: 'updateNode', id, patch: { text } }], { label: 'Edit text' }),
+      patch: (id, patch) => send([{ op: 'updateNode', id, patch }], { label: 'Edit card' }),
+      patchVice: (id, vice) => send([{ op: 'updateNode', id, patch: { vice } }], { label: 'Edit card' }),
+      setKind: (id, kind) => {
+        const vice = kind === 'note' ? { kind: null, status: null, severity: null } : kind === 'bug' ? { kind: 'bug', status: 'open' } : { kind: 'task', status: 'todo' };
+        send([{ op: 'updateNode', id, patch: { vice } }], { label: 'Change kind' });
+      },
+      remove: (ids) => send([{ op: 'removeNodes', ids }], { label: 'Delete' }),
+      resize: (id, p) => send([{ op: 'updateNode', id, patch: { x: Math.round(p.x), y: Math.round(p.y), width: Math.round(p.width), height: Math.round(p.height) } }], { label: 'Resize' }),
+      markSeen: (ids) => api('markSeen', ws.id, topic, ids).catch(() => {}),
+      openUrl: (url) => api('openUrl', url).catch(() => {}),
+      showAsset: (rel) => api('showAsset', ws.id, rel).catch(() => {}),
+    }),
+    [ws.id, topic, editingId, send] // eslint-disable-line react-hooks/exhaustive-deps
+  );
+
+  const selectedNodes = nodes.filter((n) => n.selected);
+  const toolbarFor = !editingId && !dragRef.current && selectedNodes.length === 1 ? selectedNodes[0].id : null;
+  const ctxValue = useMemo(() => ({ ...ctx, toolbarFor }), [ctx, toolbarFor]);
+
+  // ------------------------------------------------------------------ creation helpers
+
+  const viewCenter = () => {
+    const r = wrap.current.getBoundingClientRect();
+    return rf.screenToFlowPosition({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
+  };
+
+  /** A free spot near (x, y) for a w x h card: nudge diagonally while it overlaps a card. */
+  const freeSpot = (x, y, w, h) => {
+    const cards = dataRef.current.nodes.filter((n) => n.type !== 'group');
+    let px = Math.round(x - w / 2);
+    let py = Math.round(y - h / 2);
+    for (let i = 0; i < 30 && cards.some((n) => px < n.x + n.width && px + w > n.x && py < n.y + n.height && py + h > n.y); i++) {
+      px += 30;
+      py += 30;
+    }
+    return { x: px, y: py };
+  };
+
+  const addCard = useCallback(
+    (kind, at, extra = {}) => {
+      const id = rid();
+      const c = at || viewCenter();
+      let node;
+      if (kind === 'group') {
+        const p = freeSpot(c.x, c.y, 420, 320);
+        node = { id, type: 'group', label: 'New group', ...p, width: 420, height: 320 };
+      } else if (kind === 'link') {
+        const p = freeSpot(c.x, c.y, 300, 150);
+        node = { id, type: 'link', url: extra.url, ...p, width: 300, height: 150 };
+      } else {
+        const h = kind === 'note' ? 110 : 140;
+        const p = freeSpot(c.x, c.y, 260, h);
+        node = { id, type: 'text', text: extra.text || '', ...p, width: 260, height: h };
+        if (kind === 'bug') node.vice = { kind: 'bug', status: 'open' };
+        if (kind === 'task') node.vice = { kind: 'task', status: 'todo' };
+      }
+      setNodes((nds) => [...nds.map((n) => ({ ...n, selected: false })), ...toRFNodes([node], new Set([id]))]);
+      send([{ op: 'addNode', node }], { label: `Add ${kind}` });
+      if (node.type === 'text' && !extra.text) {
+        if (kind === 'note') createdEmpty.current.add(id);
+        setEditingId(id);
+      }
+      return id;
+    },
+    [send] // eslint-disable-line react-hooks/exhaustive-deps
+  );
+
+  const addImages = useCallback(
+    async (files, at) => {
+      let i = 0;
+      for (const f of files) {
+        if (!f.type.startsWith('image/')) continue;
+        try {
+          const img = await readImage(f);
+          const c = at || viewCenter();
+          await api('addImage', ws.id, topic, img.base64, img.ext, { x: c.x + i * 40, y: c.y + i * 40 }, { width: img.width, height: img.height });
+          i++;
+        } catch {
+          /* toast already shown */
+        }
+      }
+      if (!i && files.length) toast('Only images can be dropped here for now.', true);
+    },
+    [ws.id, topic] // eslint-disable-line react-hooks/exhaustive-deps
+  );
+
+  // expose to the header buttons
+  useEffect(() => {
+    window.__board = { addCard, addImages };
+    return () => {
+      if (window.__board && window.__board.addCard === addCard) window.__board = null;
+    };
+  }, [addCard, addImages]);
+
+  // ------------------------------------------------------------------ keyboard, paste, drop
+
+  useEffect(() => {
+    const isField = (t) => t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.isContentEditable);
+    const onKey = (e) => {
+      if (isField(e.target)) return;
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        api('undo', ws.id, topic).catch(() => {});
+      } else if (mod && (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))) {
+        e.preventDefault();
+        api('redo', ws.id, topic).catch(() => {});
+      } else if (e.key === 'Enter' && !mod) {
+        const sel = nodesRef.current.filter((n) => n.selected);
+        if (sel.length === 1 && sel[0].type === 'text') {
+          e.preventDefault();
+          setEditingId(sel[0].id);
+        }
+      } else if (!mod && !e.altKey && e.key.length === 1 && /[nbt]/i.test(e.key)) {
+        // N / B / T: new note / bug / task at the center
+        e.preventDefault();
+        addCard({ n: 'note', b: 'bug', t: 'task' }[e.key.toLowerCase()]);
+      }
+    };
+    const onPaste = (e) => {
+      if (isField(e.target)) return;
+      const files = Array.from(e.clipboardData ? e.clipboardData.files : []);
+      if (files.some((f) => f.type.startsWith('image/'))) {
+        e.preventDefault();
+        addImages(files);
+        return;
+      }
+      const text = e.clipboardData && e.clipboardData.getData('text/plain');
+      if (text && text.trim()) {
+        e.preventDefault();
+        const t = text.trim();
+        if (/^https?:\/\/\S+$/i.test(t)) addCard('link', null, { url: t });
+        else addCard('note', null, { text: t });
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('paste', onPaste);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('paste', onPaste);
+    };
+  }, [ws.id, topic, addCard, addImages]);
+
+  // ------------------------------------------------------------------ React Flow handlers
+
+  // React Flow 13 hands over a Changeset. Removals go through onDelete (one undo step on the
+  // backend); everything else (drag positions, selection, dimensions) is local view state.
+  const dropRemovals = (cs) => {
+    for (const c of [...cs]) if (c.type === 'remove') cs.remove(c);
+    return cs;
+  };
+  const onNodesChange = useCallback((cs) => {
+    const changes = dropRemovals(cs);
+    setNodes((nds) => changes.applyTo(nds));
+  }, []);
+  const onEdgesChange = useCallback((cs) => {
+    const changes = dropRemovals(cs);
+    setEdges((eds) => changes.applyTo(eds));
+  }, []);
+
+  const onDelete = useCallback(
+    ({ nodes: dn, edges: de }) => {
+      const ids = dn.map((n) => n.id);
+      const gone = new Set(ids);
+      const edgeIds = de.filter((e) => !gone.has(e.source) && !gone.has(e.target)).map((e) => e.id);
+      const ops = [];
+      if (ids.length) ops.push({ op: 'removeNodes', ids });
+      if (edgeIds.length) ops.push({ op: 'removeEdges', ids: edgeIds });
+      if (ops.length) send(ops, { label: 'Delete' });
+    },
+    [send]
+  );
+
+  const onConnect = useCallback(
+    (c) => {
+      if (!c.source || !c.target || c.source === c.target) return;
+      send([{ op: 'addEdge', edge: { fromNode: c.source, toNode: c.target, fromSide: c.sourceHandle || undefined, toSide: c.targetHandle || undefined, toEnd: 'arrow' } }], { label: 'Link' });
+    },
+    [send]
+  );
+
+  const onNodeDragStart = useCallback((_e, _node, dragged) => {
+    const all = dataRef.current.nodes;
+    const ids = new Set(dragged.map((n) => n.id));
+    const start = new Map(nodesRef.current.map((n) => [n.id, { ...n.position }]));
+    const groups = [];
+    for (const d of dragged) {
+      const g = all.find((n) => n.id === d.id);
+      if (g && g.type === 'group') groups.push({ id: g.id, kids: childrenOf(all, g).map((k) => k.id).filter((k) => !ids.has(k)) });
+    }
+    dragRef.current = { start, groups, dragged: ids };
+  }, []);
+
+  const onNodeDrag = useCallback(() => {
+    const d = dragRef.current;
+    if (!d || !d.groups.length) return;
+    setNodes((nds) => {
+      const pos = new Map(nds.map((n) => [n.id, n.position]));
+      const moves = new Map();
+      for (const g of d.groups) {
+        const now = pos.get(g.id);
+        const s = d.start.get(g.id);
+        if (!now || !s) continue;
+        const dx = now.x - s.x;
+        const dy = now.y - s.y;
+        for (const k of g.kids) {
+          const ks = d.start.get(k);
+          if (ks) moves.set(k, { x: ks.x + dx, y: ks.y + dy });
+        }
+      }
+      return moves.size ? nds.map((n) => (moves.has(n.id) ? { ...n, position: moves.get(n.id) } : n)) : nds;
+    });
+  }, []);
+
+  const onNodeDragStop = useCallback(() => {
+    const d = dragRef.current;
+    dragRef.current = null;
+    if (!d) return;
+    const ops = [];
+    const moved = new Set([...d.dragged, ...d.groups.flatMap((g) => g.kids)]);
+    for (const n of nodesRef.current) {
+      if (!moved.has(n.id)) continue;
+      const s = d.start.get(n.id);
+      const x = Math.round(n.position.x);
+      const y = Math.round(n.position.y);
+      if (!s || Math.round(s.x) !== x || Math.round(s.y) !== y) ops.push({ op: 'updateNode', id: n.id, patch: { x, y } });
+    }
+    if (ops.length) send(ops, { label: 'Move' });
+    if (pending.current) {
+      const p = pending.current;
+      pending.current = null;
+      applySnapshot(p);
+    }
+  }, [send, applySnapshot]);
+
+  const onSelectionChange = useCallback(
+    ({ nodes: sel }) => {
+      const unseen = sel.filter((n) => n.data && n.data.node && n.data.node.vice && n.data.node.vice.seen === false).map((n) => n.id);
+      if (unseen.length) api('markSeen', ws.id, topic, unseen).catch(() => {});
+    },
+    [ws.id, topic]
+  );
+
+  const onEdgeDoubleClick = useCallback(
+    async (_e, edge) => {
+      const label = await ask({ title: 'Link label', value: edge.label || '', placeholder: 'e.g. causes, blocks, part of' });
+      if (label == null) return;
+      send([{ op: 'updateEdge', id: edge.id, patch: { label: label.trim() || null } }], { label: 'Edit link' });
+    },
+    [ask, send]
+  );
+
+  const onPaneDoubleClick = (e) => {
+    if (!(e.target instanceof Element) || !e.target.classList.contains('react-flow__pane')) return;
+    addCard('note', rf.screenToFlowPosition({ x: e.clientX, y: e.clientY }));
+  };
+
+  return (
+    <BoardCtx.Provider value={ctxValue}>
+      <div
+        className="board-wrap"
+        ref={wrap}
+        onDoubleClick={onPaneDoubleClick}
+        onDragOver={(e) => {
+          if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'copy';
+          }
+        }}
+        onDrop={(e) => {
+          const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+          if (!files.length) return;
+          e.preventDefault();
+          addImages(files, rf.screenToFlowPosition({ x: e.clientX, y: e.clientY }));
+        }}
+      >
+        <ReactFlow
+          nodes={nodes}
+          edges={edges}
+          nodeTypes={nodeTypes}
+          onNodesChange={onNodesChange}
+          onEdgesChange={onEdgesChange}
+          onDelete={onDelete}
+          onConnect={onConnect}
+          onNodeDragStart={onNodeDragStart}
+          onNodeDrag={onNodeDrag}
+          onNodeDragStop={onNodeDragStop}
+          onSelectionChange={onSelectionChange}
+          onEdgeDoubleClick={onEdgeDoubleClick}
+          connectionMode={ConnectionMode.Loose}
+          colorMode={colorMode}
+          fitView
+          fitViewOptions={{ padding: 0.2, maxZoom: 1 }}
+          minZoom={0.1}
+          maxZoom={2.5}
+          zoomOnDoubleClick={false}
+          panOnScroll
+          selectionOnDrag
+          panOnDrag={[1, 2]}
+          selectionMode={SelectionMode.Partial}
+          deleteKeyCode={['Delete', 'Backspace']}
+          multiSelectionKeyCode={['Shift', 'Control', 'Meta']}
+          elevateNodesOnSelect={false}
+          snapToGrid
+          snapGrid={[10, 10]}
+          attributionPosition="top-right"
+        >
+          <Background variant={BackgroundVariant.Dots} gap={22} size={1.2} />
+          <Controls showInteractive={false} position="bottom-left" />
+          <MiniMap pannable zoomable position="bottom-right" nodeColor={(n) => (n.type === 'group' ? 'transparent' : colorCss(n.data.node.color) || 'var(--mm-node)')} nodeStrokeColor={(n) => (n.type === 'group' ? 'var(--mm-group)' : 'transparent')} />
+        </ReactFlow>
+      </div>
+    </BoardCtx.Provider>
+  );
+}

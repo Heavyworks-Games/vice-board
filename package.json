@@ -1,0 +1,21 @@
+{
+  "name": "vice-board",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Board module for Vice: design boards, bugs and tasks for people and AI agents.",
+  "author": "HeavyWorks Games",
+  "main": "backend.js",
+  "scripts": {
+    "test": "node --test",
+    "build:ui": "node ui-src/build.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@xyflow/react": "^13.0.3",
+    "esbuild": "^0.28.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  }
+}

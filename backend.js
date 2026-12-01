@@ -1,0 +1,653 @@
+'use strict';
+// Board - a Vice module: design boards, bug collection and task lists for people and AI agents.
+// Boards are JSON Canvas files in a workspace folder (usually <project>/vice-board/).
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const vice = require('vice');
+const { ipcMain, dialog, shell, app } = require('electron');
+
+const C = require('./lib/canvas');
+const { outline, summary, oneLine } = require('./lib/outline');
+const { place, sizeForText, overlaps } = require('./lib/layout');
+const { Workspace, BOARD_DIR } = require('./lib/workspace');
+const { TEMPLATES } = require('./lib/templates');
+
+const PERSONAL_ID = 'personal';
+const MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', svg: 'image/svg+xml', avif: 'image/avif' };
+const MAX_ASSET_BYTES = 25 * 1024 * 1024;
+
+// ------------------------------------------------------------------------------ settings
+
+const DEFAULTS = { workspaces: [], last: null, showActivity: true };
+
+function getSettings() {
+  const s = vice.storage.get('settings', {}) || {};
+  return { ...DEFAULTS, ...s, workspaces: Array.isArray(s.workspaces) ? s.workspaces : [] };
+}
+
+function saveSettings(patch) {
+  const next = { ...getSettings(), ...patch };
+  vice.storage.set('settings', next);
+  return next;
+}
+
+// ------------------------------------------------------------------------------ workspaces
+
+const workspaces = new Map(); // id -> Workspace
+
+function wsHooks() {
+  return {
+    onTopicChange: (ws, topic, store, info) => broadcastTopic(ws, topic, store, info),
+    onTopicsChange: (ws) => safeSend('topics', { workspaceId: ws.id }),
+  };
+}
+
+function personalDef() {
+  return { id: PERSONAL_ID, name: 'Personal', dir: path.join(vice.dataDir, 'boards') };
+}
+
+function loadWorkspaces() {
+  const defs = [personalDef(), ...getSettings().workspaces];
+  for (const def of defs) {
+    if (!def || !def.id || !def.dir || workspaces.has(def.id)) continue;
+    workspaces.set(def.id, new Workspace(def, wsHooks()));
+  }
+}
+
+function persistWorkspaces() {
+  saveSettings({ workspaces: [...workspaces.values()].filter((w) => w.id !== PERSONAL_ID).map((w) => w.toJSON()) });
+}
+
+function getWs(id) {
+  const ws = workspaces.get(id);
+  if (!ws) throw new Error(`Unknown workspace ${id}`);
+  return ws;
+}
+
+function addWorkspaceFolder(folder) {
+  const raw = String(folder || '').trim();
+  // never resolve a relative / empty path against the backend's cwd (the module folder)
+  if (!raw || !path.isAbsolute(raw)) throw new Error('Pick a folder (an absolute path).');
+  const abs = path.resolve(raw);
+  let isDir = false;
+  try {
+    isDir = fs.statSync(abs).isDirectory();
+  } catch {
+    /* missing */
+  }
+  if (!isDir) throw new Error(`Folder not found: ${abs}`);
+  // A folder that already holds .canvas files is used as is (an Obsidian vault folder, an
+  // existing vice-board folder); otherwise it is a project and boards go to <project>/vice-board.
+  const hasCanvas = (() => {
+    try {
+      return fs.readdirSync(abs).some((f) => f.toLowerCase().endsWith('.canvas'));
+    } catch {
+      return false;
+    }
+  })();
+  const isBoardDir = hasCanvas || path.basename(abs).toLowerCase() === BOARD_DIR;
+  const dir = isBoardDir ? abs : path.join(abs, BOARD_DIR);
+  for (const w of workspaces.values()) if (w.dir.toLowerCase() === dir.toLowerCase()) return w;
+  const projectPath = isBoardDir ? path.dirname(abs) : abs;
+  const id = crypto.createHash('sha1').update(dir.toLowerCase()).digest('hex').slice(0, 10);
+  const ws = new Workspace({ id, name: path.basename(projectPath) || abs, dir, projectPath }, wsHooks());
+  workspaces.set(id, ws);
+  persistWorkspaces();
+  return ws;
+}
+
+function workspaceView(ws) {
+  return { id: ws.id, name: ws.name, dir: ws.dir, projectPath: ws.projectPath, personal: ws.id === PERSONAL_ID, exists: ws.exists(), topics: ws.topics() };
+}
+
+// ------------------------------------------------------------------------------ UI events
+
+function safeSend(channel, payload) {
+  try {
+    vice.ui.send(channel, payload);
+  } catch {
+    /* no UI */
+  }
+}
+
+function topicPayload(ws, topic, store, extra = {}) {
+  return {
+    workspaceId: ws.id,
+    topic,
+    rev: store.rev,
+    nodes: store.nodes,
+    edges: store.edges,
+    canUndo: store.canUndo(),
+    canRedo: store.canRedo(),
+    loadError: store.loadError,
+    ...extra,
+  };
+}
+
+function broadcastTopic(ws, topic, store, info = {}) {
+  safeSend('topic', topicPayload(ws, topic, store, { external: !!info.external, by: info.actor || null, saveError: info.saveError || null }));
+}
+
+// ------------------------------------------------------------------------------ UI api
+
+const api = {
+  state() {
+    const s = getSettings();
+    return {
+      workspaces: [...workspaces.values()].map(workspaceView),
+      templates: Object.entries(TEMPLATES).map(([id, t]) => ({ id, title: t.title, description: t.description })),
+      last: s.last,
+      features: { agentTools: avail('agent-tools'), activity: activityAvailable() },
+      settings: { showActivity: s.showActivity !== false },
+    };
+  },
+  openTopic(workspaceId, topic) {
+    const ws = getWs(workspaceId);
+    const name = ws.findTopic(topic);
+    if (!name) throw new Error(`No topic "${topic}"`);
+    saveSettings({ last: { workspaceId, topic: name } });
+    return topicPayload(ws, name, ws.store(name));
+  },
+  apply(workspaceId, topic, ops, opts = {}) {
+    const ws = getWs(workspaceId);
+    const r = ws.store(topic).apply(ops, { kind: 'user' }, { label: String(opts.label || ''), mergeKey: opts.mergeKey || null });
+    return { rev: r.rev, results: r.results };
+  },
+  undo(workspaceId, topic) {
+    return getWs(workspaceId).store(topic).undo();
+  },
+  redo(workspaceId, topic) {
+    return getWs(workspaceId).store(topic).redo();
+  },
+  markSeen(workspaceId, topic, ids) {
+    return getWs(workspaceId).store(topic).markSeen(Array.isArray(ids) ? ids : null);
+  },
+  createTopic(workspaceId, name, template) {
+    return getWs(workspaceId).createTopic(name, template);
+  },
+  renameTopic(workspaceId, from, to) {
+    const ws = getWs(workspaceId);
+    const name = ws.renameTopic(from, to);
+    const s = getSettings();
+    if (s.last && s.last.workspaceId === workspaceId && s.last.topic === from) saveSettings({ last: { workspaceId, topic: name } });
+    return name;
+  },
+  trashTopic(workspaceId, topic) {
+    return getWs(workspaceId).trashTopic(topic);
+  },
+  async addWorkspace() {
+    const r = await dialog.showOpenDialog({ title: 'Pick a game project (boards go to its vice-board folder) or a folder with .canvas files', properties: ['openDirectory'] });
+    if (!r || r.canceled || !r.filePaths || !r.filePaths[0]) return { canceled: true };
+    return { workspace: workspaceView(addWorkspaceFolder(r.filePaths[0])) };
+  },
+  addWorkspacePath(folder) {
+    return { workspace: workspaceView(addWorkspaceFolder(folder)) };
+  },
+  removeWorkspace(id) {
+    if (id === PERSONAL_ID) throw new Error('The Personal workspace cannot be removed');
+    const ws = getWs(id);
+    ws.close();
+    workspaces.delete(id);
+    persistWorkspaces();
+    return true; // files stay on disk
+  },
+  /** Image pasted or dropped in the UI: save under assets/ and add an image card. */
+  addImage(workspaceId, topic, base64, ext, at = {}, size = {}) {
+    const ws = getWs(workspaceId);
+    const buf = Buffer.from(String(base64 || ''), 'base64');
+    if (!buf.length) throw new Error('Empty image');
+    if (buf.length > MAX_ASSET_BYTES) throw new Error('Images up to 25 MB');
+    const rel = ws.saveAsset(topic, buf, ext);
+    const w = Math.max(80, Math.min(560, Math.round(size.width || 360)));
+    const h = Math.max(60, Math.round(size.height ? (size.height * w) / (size.width || w) : w * 0.6));
+    const store = ws.store(topic);
+    let pos;
+    if (Number.isFinite(at.x) && Number.isFinite(at.y)) {
+      // where it was pasted / dropped, nudged until it covers no card
+      pos = { x: Math.round(at.x - w / 2), y: Math.round(at.y - h / 2) };
+      const cards = store.nodes.filter((n) => n.type !== 'group');
+      for (let i = 0; i < 40 && cards.some((n) => overlaps({ ...pos, width: w, height: h }, n, 0)); i++) {
+        pos = { x: pos.x + 40, y: pos.y + 40 };
+      }
+    } else pos = place(store.nodes, { width: w, height: h });
+    const r = store.apply([{ op: 'addNode', node: { type: 'file', file: rel, x: pos.x, y: pos.y, width: w, height: h } }], { kind: 'user' }, { label: 'Paste image' });
+    return { id: r.results[0], file: rel };
+  },
+  /** data: URL of an image asset (the UI cannot read the disk). */
+  asset(workspaceId, rel) {
+    const abs = getWs(workspaceId).resolveAsset(rel);
+    const st = fs.statSync(abs);
+    if (st.size > MAX_ASSET_BYTES) throw new Error('Image too large to preview');
+    const ext = path.extname(abs).slice(1).toLowerCase();
+    return `data:${MIME[ext] || 'application/octet-stream'};base64,${fs.readFileSync(abs).toString('base64')}`;
+  },
+  showAsset(workspaceId, rel) {
+    shell.showItemInFolder(getWs(workspaceId).resolveAsset(rel));
+    return true;
+  },
+  openFolder(workspaceId) {
+    const ws = getWs(workspaceId);
+    fs.mkdirSync(ws.dir, { recursive: true });
+    return shell.openPath(ws.dir);
+  },
+  openUrl(url) {
+    if (!/^https?:\/\//i.test(String(url || ''))) throw new Error('Only http(s) links can be opened');
+    return shell.openExternal(String(url));
+  },
+  setSettings(patch) {
+    const s = saveSettings({ showActivity: patch && patch.showActivity !== false });
+    return { showActivity: s.showActivity };
+  },
+};
+
+ipcMain.handle('api', async (_event, method, ...args) => {
+  const fn = api[method];
+  if (typeof fn !== 'function') throw new Error(`Unknown method ${method}`);
+  return fn(...args);
+});
+
+// ------------------------------------------------------------------------------ agent tools
+
+function avail(id) {
+  try {
+    return !!(vice.modules && vice.modules.isAvailable(id));
+  } catch {
+    return false;
+  }
+}
+
+function activityAvailable() {
+  return !!(vice.activity && typeof vice.activity.show === 'function') && getSettings().showActivity !== false;
+}
+
+/** "Bugs", "Food Cart/Bugs", or { workspace, topic } -> { ws, topic | null }. */
+function resolveTopic(args = {}, { mustExist = true } = {}) {
+  let wsName = args.workspace ? String(args.workspace) : '';
+  let topic = String(args.topic || '').trim();
+  if (!wsName && topic.includes('/')) {
+    const i = topic.lastIndexOf('/');
+    wsName = topic.slice(0, i).trim();
+    topic = topic.slice(i + 1).trim();
+  }
+  let candidates = [...workspaces.values()];
+  if (wsName) {
+    const w = wsName.toLowerCase();
+    candidates = candidates.filter((ws) => ws.name.toLowerCase() === w || ws.id === wsName || (ws.projectPath && ws.projectPath.toLowerCase() === w));
+    if (!candidates.length) throw new Error(`Unknown workspace "${wsName}". Workspaces: ${[...workspaces.values()].map((w2) => w2.name).join(', ')}.`);
+  }
+  if (!topic) throw new Error('Give a topic (board) name. Call board_topics to list them.');
+  const hits = candidates.map((ws) => ({ ws, topic: ws.findTopic(topic) })).filter((h) => h.topic);
+  if (hits.length === 1) return hits[0];
+  if (hits.length > 1) throw new Error(`"${topic}" exists in several workspaces (${hits.map((h) => h.ws.name).join(', ')}); pass "<workspace>/${topic}".`);
+  if (mustExist) throw new Error(`No topic "${topic}". Call board_topics to list topics.`);
+  if (candidates.length !== 1 && !wsName) {
+    const projects = candidates.filter((w) => w.id !== PERSONAL_ID);
+    if (projects.length === 1) return { ws: projects[0], topic: null, name: topic };
+    throw new Error(`Topic "${topic}" does not exist yet; say which workspace to create it in ("<workspace>/${topic}"). Workspaces: ${candidates.map((w) => w.name).join(', ')}.`);
+  }
+  return { ws: candidates[0], topic: null, name: topic };
+}
+
+function agentActor(meta = {}) {
+  return { kind: 'agent', agent: meta.agent || 'agent', sessionId: meta.sessionId || meta.callId || 'agent' };
+}
+
+function findGroup(store, ref) {
+  if (!ref) return null;
+  const r = String(ref).trim().toLowerCase();
+  const groups = store.nodes.filter((n) => n.type === 'group');
+  const g = groups.find((x) => x.id === ref) || groups.find((x) => (x.label || '').trim().toLowerCase() === r);
+  if (!g) throw new Error(`No group "${ref}". Groups: ${groups.map((x) => `${x.label || '(untitled)'} (${x.id})`).join(', ') || 'none'}.`);
+  return g;
+}
+
+function cardText(args) {
+  const text = String(args.text || '').trim();
+  if (!text) throw new Error('text is required');
+  return text;
+}
+
+function viceFields(args, kind) {
+  const v = {};
+  if (kind === 'bug' || kind === 'task') v.kind = kind;
+  if (args.status != null) {
+    const allowed = C.STATUSES[kind];
+    if (!allowed) throw new Error(`status applies to bugs and tasks, not ${kind}`);
+    if (!allowed.includes(args.status)) throw new Error(`status for a ${kind} is one of: ${allowed.join(', ')}`);
+    v.status = args.status;
+  } else if (kind === 'bug') v.status = 'open';
+  else if (kind === 'task') v.status = 'todo';
+  if (args.severity != null) {
+    if (kind !== 'bug') throw new Error('severity applies to bugs');
+    if (!C.SEVERITIES.includes(args.severity)) throw new Error(`severity is one of: ${C.SEVERITIES.join(', ')}`);
+    v.severity = args.severity;
+  }
+  if (args.assignee != null) v.assignee = String(args.assignee).slice(0, 60);
+  if (args.due != null) v.due = String(args.due).slice(0, 30);
+  return v;
+}
+
+// --- activity cards: one per (agent session, topic), listing what the agent changed, with Undo
+
+const agentCards = new Map(); // cardId -> { ws, topic, sessionId, items: [] }
+
+function cardIdFor(ws, topic, sessionId) {
+  return 'agent-' + crypto.createHash('sha1').update(`${ws.id}\n${topic}\n${sessionId}`).digest('hex').slice(0, 16);
+}
+
+function noteAgentChange(ws, topic, meta, label, detail) {
+  if (!activityAvailable()) return;
+  const sessionId = (meta && meta.sessionId) || null;
+  const id = cardIdFor(ws, topic, sessionId || (meta && meta.callId) || 'agent');
+  let c = agentCards.get(id);
+  const fresh = !c;
+  if (!c) {
+    c = { ws, topic, sessionId: agentActor(meta).sessionId, items: [] };
+    agentCards.set(id, c);
+  }
+  c.items.push({ id: String(c.items.length + 1), label, detail: detail ? clip(detail, 90) : undefined, status: 'done' });
+  const card = {
+    title: 'Board',
+    subtitle: `${ws.name} · ${topic}`,
+    iconModuleId: vice.moduleId,
+    status: 'done',
+    items: c.items.slice(-12),
+    actions: [
+      { id: 'open', label: 'Open board', kind: 'primary' },
+      { id: 'undo', label: 'Undo AI changes', kind: 'danger' },
+    ],
+    autoCollapseMs: 8000,
+  };
+  try {
+    if (fresh) vice.activity.show({ id, ...(sessionId ? { sessionId } : {}), ...card });
+    else vice.activity.update(id, card);
+  } catch (err) {
+    vice.log('activity failed:', err && err.message);
+  }
+}
+
+const clip = (s, n) => (String(s).length > n ? String(s).slice(0, n - 1) + '…' : String(s));
+
+if (typeof vice.on === 'function') {
+  vice.on('activity-action', ({ cardId, actionId }) => {
+    const c = agentCards.get(cardId);
+    if (!c) return;
+    if (actionId === 'open') {
+      saveSettings({ last: { workspaceId: c.ws.id, topic: c.topic } });
+      safeSend('focus-topic', { workspaceId: c.ws.id, topic: c.topic });
+      Promise.resolve(vice.ui.open()).catch(() => {});
+    } else if (actionId === 'undo') {
+      const n = c.ws.store(c.topic).undoAgentSession(c.sessionId);
+      try {
+        vice.activity.update(cardId, {
+          status: 'stopped',
+          items: [...c.items.slice(-11), { id: 'undo', label: n ? `Undid ${n} change${n === 1 ? '' : 's'}` : 'Nothing left to undo', status: 'stopped' }],
+          actions: [{ id: 'open', label: 'Open board', kind: 'primary' }],
+        });
+      } catch {
+        /* ignore */
+      }
+    } else if (actionId === 'vice:dismiss') {
+      agentCards.delete(cardId);
+    }
+  });
+}
+
+const TOOLS = [
+  {
+    name: 'topics',
+    description: 'List Board workspaces and topics (design boards, bug lists, task lists) with card / open bug / open task counts.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'read',
+    description:
+      'Read one board as an outline: groups, cards (id, kind, status, text), links. Image cards and bug screenshots are listed as absolute file paths; open them with your file viewer to see them.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        topic: { type: 'string', description: 'Topic name, or "<workspace>/<topic>".' },
+        kinds: { type: 'array', items: { type: 'string', enum: ['note', 'image', 'file', 'link', 'bug', 'task'] } },
+        status: { type: 'array', items: { type: 'string', enum: ['open', 'fixed', 'wontfix', 'todo', 'doing', 'done'] } },
+        full: { type: 'boolean', description: 'Full card text (default: first 280 characters).' },
+      },
+      required: ['topic'],
+    },
+  },
+  {
+    name: 'search',
+    description: 'Search card text across all boards. Optional kind / status filters.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        kind: { type: 'string', enum: ['note', 'link', 'bug', 'task', 'image'] },
+        status: { type: 'string' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'add',
+    description:
+      'Add a card to a board (created if missing): note, bug or task (Markdown text, first line = title) or link. Placed automatically, optionally in a group. Attach an image file with image.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        topic: { type: 'string' },
+        kind: { type: 'string', enum: ['note', 'bug', 'task', 'link'] },
+        text: { type: 'string', description: 'Markdown. For a link: an optional caption.' },
+        url: { type: 'string', description: 'For kind=link.' },
+        group: { type: 'string', description: 'Group label or id.' },
+        status: { type: 'string' },
+        severity: { type: 'string', enum: ['low', 'normal', 'high', 'critical'] },
+        assignee: { type: 'string' },
+        due: { type: 'string' },
+        image: { type: 'string', description: 'Absolute path of an image to attach (copied into the board).' },
+      },
+      required: ['topic', 'kind'],
+    },
+  },
+  {
+    name: 'update',
+    description: 'Change a card: text (replace or append), status, severity, assignee, due, or move it into a group. Never deletes.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        topic: { type: 'string' },
+        id: { type: 'string', description: 'Card id from board_read.' },
+        text: { type: 'string', description: 'New full text.' },
+        append: { type: 'string', description: 'Text added below the current text.' },
+        status: { type: 'string' },
+        severity: { type: 'string', enum: ['low', 'normal', 'high', 'critical'] },
+        assignee: { type: 'string' },
+        due: { type: 'string' },
+        group: { type: 'string', description: 'Move into this group (label or id).' },
+      },
+      required: ['topic', 'id'],
+    },
+  },
+  {
+    name: 'link',
+    description: 'Draw an arrow between two cards on the same board, with an optional label.',
+    inputSchema: {
+      type: 'object',
+      properties: { topic: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' }, label: { type: 'string' } },
+      required: ['topic', 'from', 'to'],
+    },
+  },
+];
+
+const tools = {
+  topics() {
+    const lines = [];
+    for (const ws of workspaces.values()) {
+      const topics = ws.topics();
+      lines.push(`${ws.name}${ws.projectPath ? ` (${ws.projectPath})` : ''}: ${topics.length ? '' : 'no topics yet'}`);
+      for (const t of topics) lines.push(`- ${t.name}: ${t.text}${t.error ? ` (unreadable: ${t.error})` : ''}`);
+    }
+    return lines.join('\n');
+  },
+
+  read(args = {}) {
+    const { ws, topic } = resolveTopic(args);
+    const store = ws.store(topic);
+    return outline(store, {
+      dir: ws.dir,
+      name: `${ws.name} / ${topic}`,
+      file: path.join(ws.dir, `${topic}.canvas`),
+      full: !!args.full,
+      kinds: Array.isArray(args.kinds) && args.kinds.length ? args.kinds : null,
+      statuses: Array.isArray(args.status) && args.status.length ? args.status : null,
+    });
+  },
+
+  search(args = {}) {
+    const q = String(args.query || '').trim().toLowerCase();
+    if (q.length < 2) throw new Error('query needs at least 2 characters');
+    const out = [];
+    for (const ws of workspaces.values()) {
+      for (const t of ws.topicNames()) {
+        const store = ws.store(t);
+        for (const n of store.nodes) {
+          if (n.type === 'group') continue;
+          const k = C.kindOf(n);
+          if (args.kind && k !== args.kind) continue;
+          if (args.status && (n.vice || {}).status !== args.status) continue;
+          const hay = `${n.text || ''} ${n.url || ''} ${n.file || ''}`.toLowerCase();
+          if (!hay.includes(q)) continue;
+          out.push(`- ${ws.name}/${t} ${n.id} [${k}${(n.vice || {}).status ? ' ' + n.vice.status : ''}]: ${clip(oneLine(n.text || n.url || n.file), 160)}`);
+          if (out.length >= 50) break;
+        }
+      }
+    }
+    return out.length ? out.join('\n') : 'No matches.';
+  },
+
+  add(args = {}, meta = {}) {
+    const r = resolveTopic(args, { mustExist: false });
+    const ws = r.ws;
+    let topic = r.topic;
+    let created = false;
+    if (!topic) {
+      topic = ws.createTopic(r.name, 'blank');
+      created = true;
+    }
+    const store = ws.store(topic);
+    const kind = String(args.kind || 'note');
+    if (!['note', 'bug', 'task', 'link'].includes(kind)) throw new Error('kind is one of: note, bug, task, link');
+    const group = findGroup(store, args.group);
+    const ops = [];
+    let node;
+    if (kind === 'link') {
+      const url = String(args.url || '').trim();
+      if (!/^https?:\/\//i.test(url)) throw new Error('url must start with http:// or https://');
+      node = { type: 'link', url, width: 300, height: 160 };
+    } else {
+      const text = cardText(args);
+      const size = sizeForText(text, kind);
+      node = { type: 'text', text, ...size, vice: viceFields(args, kind) };
+    }
+    if (args.image) {
+      const rel = ws.importAsset(topic, args.image);
+      if (kind === 'bug' || kind === 'task') {
+        node.vice = { ...(node.vice || {}), images: [rel] };
+        node.height = Math.max(node.height, 260);
+      } else {
+        // a note with a picture: the picture becomes its own card, linked below
+        const pos = place(store.nodes, { width: 360, height: 220, group });
+        ops.push({ op: 'addNode', node: { id: C.newId(), type: 'file', file: rel, x: pos.x, y: pos.y, width: 360, height: 220 } });
+      }
+    }
+    const pos = place(store.nodes.concat(ops.map((o) => o.node)), { width: node.width, height: node.height, group });
+    node = { id: C.newId(), ...node, x: pos.x, y: pos.y };
+    ops.push({ op: 'addNode', node });
+    if (group && pos.groupHeight) ops.push({ op: 'updateNode', id: group.id, patch: { height: pos.groupHeight } });
+    store.apply(ops, agentActor(meta), { label: `Add ${kind}` });
+    noteAgentChange(ws, topic, meta, `Added ${kind}`, C.titleOf(node));
+    return `Added ${kind} ${node.id} to ${ws.name}/${topic}${group ? ` in "${group.label}"` : ''}${created ? ' (new topic)' : ''}.`;
+  },
+
+  update(args = {}, meta = {}) {
+    const { ws, topic } = resolveTopic(args);
+    const store = ws.store(topic);
+    const n = store.node(String(args.id || ''));
+    if (!n) throw new Error(`No card ${args.id} in ${topic}`);
+    const kind = C.kindOf(n);
+    const patch = {};
+    const changes = [];
+    if (args.text != null || args.append != null) {
+      if (n.type !== 'text') throw new Error(`A ${kind} card has no text`);
+      patch.text = args.text != null ? String(args.text) : `${n.text || ''}\n\n${String(args.append)}`.trim();
+      changes.push('text');
+    }
+    const vf = {};
+    for (const k of ['status', 'severity', 'assignee', 'due']) if (args[k] != null) vf[k] = args[k];
+    if (Object.keys(vf).length) {
+      const fields = viceFields(vf, kind);
+      delete fields.kind;
+      if (args.status == null) delete fields.status;
+      patch.vice = fields;
+      changes.push(...Object.keys(vf).map((k) => `${k} ${vf[k]}`));
+    }
+    const ops = [];
+    if (args.group) {
+      const g = findGroup(store, args.group);
+      const others = store.nodes.filter((x) => x.id !== n.id);
+      const pos = place(others, { width: n.width, height: n.height, group: g });
+      patch.x = pos.x;
+      patch.y = pos.y;
+      if (pos.groupHeight) ops.push({ op: 'updateNode', id: g.id, patch: { height: pos.groupHeight } });
+      changes.push(`moved to ${g.label}`);
+    }
+    if (!changes.length) throw new Error('Nothing to change');
+    ops.unshift({ op: 'updateNode', id: n.id, patch });
+    store.apply(ops, agentActor(meta), { label: 'Update card' });
+    noteAgentChange(ws, topic, meta, `Updated ${kind}`, `${C.titleOf(store.node(n.id))}: ${changes.join(', ')}`);
+    return `Updated ${n.id}: ${changes.join(', ')}.`;
+  },
+
+  link(args = {}, meta = {}) {
+    const { ws, topic } = resolveTopic(args);
+    const store = ws.store(topic);
+    for (const id of [args.from, args.to]) if (!store.node(String(id || ''))) throw new Error(`No card ${id} in ${topic}`);
+    const edge = { fromNode: String(args.from), toNode: String(args.to) };
+    if (args.label) edge.label = String(args.label).slice(0, 80);
+    const r = store.apply([{ op: 'addEdge', edge }], agentActor(meta), { label: 'Link cards' });
+    noteAgentChange(ws, topic, meta, 'Linked cards', `${C.titleOf(store.node(edge.fromNode))} → ${C.titleOf(store.node(edge.toNode))}`);
+    return `Linked ${args.from} -> ${args.to} (${r.results[0]}).`;
+  },
+};
+
+for (const t of TOOLS) {
+  vice.exports.handle(`tool:${t.name}`, async (_ctx, args = {}, meta = {}) => tools[t.name](args || {}, meta || {}));
+}
+
+async function registerTools() {
+  try {
+    if (!avail('agent-tools')) return;
+    await vice.modules.call('agent-tools', 'registerTools', [TOOLS]);
+  } catch (err) {
+    vice.log('agent-tools registration skipped:', err && (err.code || err.message));
+  }
+}
+
+// ------------------------------------------------------------------------------ lifecycle
+
+loadWorkspaces();
+registerTools();
+if (typeof vice.on === 'function') {
+  vice.on('modules-change', () => {
+    registerTools();
+    safeSend('features', { agentTools: avail('agent-tools'), activity: activityAvailable() });
+  });
+}
+if (app && typeof app.on === 'function') {
+  app.on('before-quit', () => {
+    for (const ws of workspaces.values()) ws.flushAll();
+  });
+}
+
+module.exports = { api, tools, TOOLS, workspaces }; // for tests
