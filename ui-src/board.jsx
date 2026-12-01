@@ -60,7 +60,7 @@ function toRFEdges(edges, selected, nodes = []) {
   });
 }
 
-export function Board({ ws, topic, data, ask, focusId, onFocused }) {
+export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = false }) {
   const rf = useReactFlow();
   const wrap = useRef(null);
   const [nodes, setNodes] = useState(() => toRFNodes(data.nodes, new Set()));
@@ -111,7 +111,19 @@ export function Board({ ws, topic, data, ask, focusId, onFocused }) {
     onFocused();
   }, [focusId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const send = useCallback((ops, opts = {}) => api('apply', ws.id, topic, ops, opts).catch(() => applySnapshot(dataRef.current)), [ws.id, topic, applySnapshot]);
+  const roRef = useRef(readOnly);
+  roRef.current = readOnly;
+  const send = useCallback(
+    (ops, opts = {}) => {
+      if (roRef.current) {
+        toast('This shared board is view-only for you.');
+        applySnapshot(dataRef.current);
+        return Promise.resolve(null);
+      }
+      return api('apply', ws.id, topic, ops, opts).catch(() => applySnapshot(dataRef.current));
+    },
+    [ws.id, topic, applySnapshot]
+  );
 
   const nodeById = (id) => dataRef.current.nodes.find((n) => n.id === id);
 
@@ -129,6 +141,7 @@ export function Board({ ws, topic, data, ask, focusId, onFocused }) {
       editingId,
       toolbarFor: null,
       startEditing: (id) => {
+        if (roRef.current) return;
         const n = nodeById(id);
         if (n && n.type === 'text') setEditingId(id);
       },
@@ -167,7 +180,7 @@ export function Board({ ws, topic, data, ask, focusId, onFocused }) {
   );
 
   const selectedNodes = nodes.filter((n) => n.selected);
-  const toolbarFor = !editingId && !dragRef.current && selectedNodes.length === 1 ? selectedNodes[0].id : null;
+  const toolbarFor = !readOnly && !editingId && !dragRef.current && selectedNodes.length === 1 ? selectedNodes[0].id : null;
   const ctxValue = useMemo(() => ({ ...ctx, toolbarFor }), [ctx, toolbarFor]);
 
   // ------------------------------------------------------------------ creation helpers
@@ -302,6 +315,7 @@ export function Board({ ws, topic, data, ask, focusId, onFocused }) {
       if (isField(e.target)) return;
       const mod = e.ctrlKey || e.metaKey;
       const k = e.key.toLowerCase();
+      if (roRef.current && !(mod && (k === 'f' || k === 'a' || k === 'c'))) return; // view only: find, select, copy
       if (mod && k === 'f') {
         e.preventDefault();
         setSearch((s) => s || { q: '', i: 0 });
@@ -346,7 +360,7 @@ export function Board({ ws, topic, data, ask, focusId, onFocused }) {
       }
     };
     const onPaste = (e) => {
-      if (isField(e.target)) return;
+      if (isField(e.target) || roRef.current) return;
       const clipText = (e.clipboardData && e.clipboardData.getData('text/plain')) || '';
       if (clipText.startsWith(CLIP_PREFIX) || (lastCopy && !clipText && !(e.clipboardData && e.clipboardData.files.length))) {
         e.preventDefault();
@@ -491,6 +505,7 @@ export function Board({ ws, topic, data, ask, focusId, onFocused }) {
   );
 
   const onPaneDoubleClick = (e) => {
+    if (readOnly) return;
     if (!(e.target instanceof Element) || !e.target.classList.contains('react-flow__pane')) return;
     addCard('note', rf.screenToFlowPosition({ x: e.clientX, y: e.clientY }));
   };
@@ -508,6 +523,7 @@ export function Board({ ws, topic, data, ask, focusId, onFocused }) {
           }
         }}
         onDrop={(e) => {
+          if (readOnly) return;
           const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
           if (!files.length) return;
           e.preventDefault();
@@ -571,7 +587,9 @@ export function Board({ ws, topic, data, ask, focusId, onFocused }) {
           selectionOnDrag
           panOnDrag={[1, 2]}
           selectionMode={SelectionMode.Partial}
-          deleteKeyCode={['Delete', 'Backspace']}
+          deleteKeyCode={readOnly ? null : ['Delete', 'Backspace']}
+          nodesDraggable={!readOnly}
+          nodesConnectable={!readOnly}
           multiSelectionKeyCode={['Shift', 'Control', 'Meta']}
           elevateNodesOnSelect={false}
           snapToGrid

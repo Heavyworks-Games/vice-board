@@ -174,9 +174,19 @@ export function AssetImg({ rel, className, alt = '' }) {
   const [src, setSrc] = useState(null);
   useEffect(() => {
     let live = true;
-    assetUrl(ctx.workspaceId, rel).then((u) => live && setSrc(u));
+    let tries = 0;
+    let timer;
+    // images of shared projects may still be downloading: retry for a while
+    const load = () =>
+      assetUrl(ctx.workspaceId, rel).then((u) => {
+        if (!live) return;
+        if (u) setSrc(u);
+        else if (tries++ < 20) timer = setTimeout(load, 1500);
+      });
+    load();
     return () => {
       live = false;
+      clearTimeout(timer);
     };
   }, [ctx.workspaceId, rel]);
   return src ? <img className={className} src={src} alt={alt} draggable={false} /> : <div className={`${className} img-loading`} />;

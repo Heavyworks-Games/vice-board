@@ -14,8 +14,10 @@ const { place, sizeForText, overlaps } = require('./lib/layout');
 const { Workspace, BOARD_DIR } = require('./lib/workspace');
 const { TEMPLATES } = require('./lib/templates');
 const { toMarkdown } = require('./lib/export');
+const { SharedSpace } = require('./lib/shared');
 
 const PERSONAL_ID = 'personal';
+const WRITE_ROLES = new Set(['owner', 'editor']);
 const MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', svg: 'image/svg+xml', avif: 'image/avif' };
 const MAX_ASSET_BYTES = 25 * 1024 * 1024;
 const MAX_INLINE_IMAGES = 6;
@@ -24,11 +26,11 @@ const MAX_BATCH = 50;
 
 // ------------------------------------------------------------------------------ settings
 
-const DEFAULTS = { workspaces: [], last: null, showActivity: true };
+const DEFAULTS = { workspaces: [], last: null, showActivity: true, shares: {} };
 
 function getSettings() {
   const s = vice.storage.get('settings', {}) || {};
-  return { ...DEFAULTS, ...s, workspaces: Array.isArray(s.workspaces) ? s.workspaces : [] };
+  return { ...DEFAULTS, ...s, workspaces: Array.isArray(s.workspaces) ? s.workspaces : [], shares: s.shares && typeof s.shares === 'object' ? s.shares : {} };
 }
 
 function saveSettings(patch) {
@@ -43,8 +45,16 @@ const workspaces = new Map(); // id -> Workspace
 
 function wsHooks() {
   return {
-    onTopicChange: (ws, topic, store, info) => broadcastTopic(ws, topic, store, info),
-    onTopicsChange: (ws) => safeSend('topics', { workspaceId: ws.id }),
+    onTopicChange: (ws, topic, store, info) => {
+      const sp = spaces.get(ws.id);
+      if (sp && !(info && (info.remote || info.meta || info.saveError))) sp.onLocalChange(topic);
+      broadcastTopic(ws, topic, store, info);
+    },
+    onTopicsChange: (ws) => {
+      const sp = spaces.get(ws.id);
+      if (sp) sp.onLocalTopics();
+      safeSend('topics', { workspaceId: ws.id });
+    },
   };
 }
 
@@ -54,9 +64,12 @@ function personalDef() {
 
 function loadWorkspaces() {
   const defs = [personalDef(), ...getSettings().workspaces];
+  const shares = getSettings().shares;
   for (const def of defs) {
     if (!def || !def.id || !def.dir || workspaces.has(def.id)) continue;
-    workspaces.set(def.id, new Workspace(def, wsHooks()));
+    const ws = new Workspace(def, wsHooks());
+    ws.joined = !!(shares[def.id] && shares[def.id].joined);
+    workspaces.set(def.id, ws);
   }
 }
 
@@ -103,7 +116,7 @@ function addWorkspaceFolder(folder) {
 }
 
 function workspaceView(ws) {
-  return { id: ws.id, name: ws.name, dir: ws.dir, projectPath: ws.projectPath, personal: ws.id === PERSONAL_ID, exists: ws.exists(), topics: ws.topics() };
+  return { id: ws.id, name: ws.name, dir: ws.dir, projectPath: ws.projectPath, personal: ws.id === PERSONAL_ID, joined: !!ws.joined, exists: ws.exists(), topics: ws.topics(), shared: shareView(ws) };
 }
 
 // ------------------------------------------------------------------------------ UI events
@@ -126,8 +139,100 @@ function topicPayload(ws, topic, store, extra = {}) {
     canUndo: store.canUndo(),
     canRedo: store.canRedo(),
     loadError: store.loadError,
+    shared: shareView(ws),
     ...extra,
   };
+}
+
+// ------------------------------------------------------------------------------ sharing (Sync module)
+// A whole workspace (project) is shared: every board in it syncs live, including new ones.
+
+const spaces = new Map(); // workspaceId -> SharedSpace
+
+async function syncSession() {
+  if (!avail('sync')) return { server: null, token: null, user: null };
+  try {
+    return (await vice.modules.call('sync', 'session', [])) || { token: null };
+  } catch {
+    return { server: null, token: null, user: null };
+  }
+}
+
+async function syncRequest(method, p, body) {
+  if (!avail('sync')) throw new Error('Install the Sync module to share projects.');
+  return vice.modules.call('sync', 'request', [{ method, path: p, body }]);
+}
+
+function shareOf(wsId) {
+  return getSettings().shares[wsId] || null;
+}
+
+function setShare(wsId, share) {
+  const shares = { ...getSettings().shares };
+  if (share) shares[wsId] = share;
+  else delete shares[wsId];
+  saveSettings({ shares });
+}
+
+function shareView(ws) {
+  const share = shareOf(ws.id);
+  if (!share) return null;
+  const sp = spaces.get(ws.id);
+  return { id: share.id, server: share.server, title: share.title, role: sp ? sp.role : share.role || 'editor', status: sp ? sp.status : 'stopped', people: sp ? sp.people : [] };
+}
+
+function colorFor(login) {
+  let h = 0;
+  for (const ch of String(login || '')) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return `hsl(${h % 360} 70% 55%)`;
+}
+
+/** Start (or restart) the live sync of a shared workspace. */
+function startSpace(ws) {
+  const share = shareOf(ws.id);
+  if (!share || !share.id) return null;
+  const old = spaces.get(ws.id);
+  if (old) old.close();
+  const sp = new SharedSpace({
+    workspace: ws,
+    spaceId: share.id,
+    role: share.role || 'editor',
+    session: async () => {
+      const s = await syncSession();
+      // a project belongs to the server it was shared on
+      return s.server === share.server ? s : { server: share.server, token: null, user: null };
+    },
+    onStatus: (st) => {
+      if (st.status === 'online') {
+        syncSession().then((s) => s.user && !sp.closed && sp.setPresence({ user: { login: s.user.login, name: s.user.name || s.user.login, color: colorFor(s.user.login) } }));
+        if (st.role && st.role !== (shareOf(ws.id) || {}).role) setShare(ws.id, { ...shareOf(ws.id), role: st.role });
+      }
+      safeSend('sync-status', { workspaceId: ws.id, ...st });
+    },
+  });
+  sp.onTopicsChanged = () => safeSend('topics', { workspaceId: ws.id });
+  sp.onAssets = () => safeSend('assets', { workspaceId: ws.id });
+  spaces.set(ws.id, sp);
+  sp.start().catch(() => {});
+  return sp;
+}
+
+function stopSpace(ws) {
+  const sp = spaces.get(ws.id);
+  if (sp) sp.close();
+  spaces.delete(ws.id);
+}
+
+function startAllSpaces() {
+  for (const ws of workspaces.values()) if (shareOf(ws.id)) startSpace(ws);
+}
+
+/** View-only shared projects refuse changes (UI and agents alike). */
+function assertWritable(ws) {
+  const sp = spaces.get(ws.id);
+  const share = shareOf(ws.id);
+  const role = sp ? sp.role : share && share.role;
+  if (share && !['owner', 'editor'].includes(role)) throw new Error('This shared project is view-only for you.');
 }
 
 function broadcastTopic(ws, topic, store, info = {}) {
@@ -143,7 +248,7 @@ const api = {
       workspaces: [...workspaces.values()].map(workspaceView),
       templates: Object.entries(TEMPLATES).map(([id, t]) => ({ id, title: t.title, description: t.description })),
       last: s.last,
-      features: { agentTools: avail('agent-tools'), activity: activityAvailable() },
+      features: { agentTools: avail('agent-tools'), activity: activityAvailable(), sync: avail('sync') },
       settings: { showActivity: s.showActivity !== false },
     };
   },
@@ -156,6 +261,7 @@ const api = {
   },
   apply(workspaceId, topic, ops, opts = {}) {
     const ws = getWs(workspaceId);
+    assertWritable(ws);
     const r = ws.store(topic).apply(ops, { kind: 'user' }, { label: String(opts.label || ''), mergeKey: opts.mergeKey || null });
     return { rev: r.rev, results: r.results };
   },
@@ -169,17 +275,126 @@ const api = {
     return getWs(workspaceId).store(topic).markSeen(Array.isArray(ids) ? ids : null);
   },
   createTopic(workspaceId, name, template) {
-    return getWs(workspaceId).createTopic(name, template);
+    const ws = getWs(workspaceId);
+    assertWritable(ws);
+    return ws.createTopic(name, template);
   },
   renameTopic(workspaceId, from, to) {
     const ws = getWs(workspaceId);
-    const name = ws.renameTopic(from, to);
+    assertWritable(ws);
+    const name = ws.renameTopic(from, to); // the shared space picks the new name up (onTopicsChange)
     const s = getSettings();
     if (s.last && s.last.workspaceId === workspaceId && s.last.topic === from) saveSettings({ last: { workspaceId, topic: name } });
     return name;
   },
   trashTopic(workspaceId, topic) {
-    return getWs(workspaceId).trashTopic(topic);
+    const ws = getWs(workspaceId);
+    assertWritable(ws);
+    const sp = spaces.get(ws.id);
+    const name = ws.findTopic(topic) || topic;
+    if (sp) sp.removeTopic(name); // trashed for everyone (they keep it in .trash)
+    return ws.trashTopic(name);
+  },
+
+  // ---- sharing (whole projects)
+  async syncState() {
+    const installed = avail('sync');
+    const s = installed ? await syncSession() : { token: null };
+    return { installed, signedIn: !!s.token, user: s.user || null, server: s.server || null };
+  },
+  async openSync() {
+    if (!avail('sync')) throw new Error('Install the Sync module (Module Library) to share projects.');
+    await vice.modules.call('sync', 'open', []);
+    return true;
+  },
+  /** Share a workspace with all its boards: creates it on the server and returns its first invite. */
+  async shareWorkspace(workspaceId, role = 'editor') {
+    const ws = getWs(workspaceId);
+    if (shareOf(ws.id)) throw new Error('This project is already shared.');
+    const s = await syncSession();
+    if (!s.token) throw Object.assign(new Error('Sign in to Sync first.'), { code: 'SIGNED_OUT' });
+    const { board } = await syncRequest('POST', '/v1/boards', { title: ws.name });
+    setShare(ws.id, { id: board.id, server: s.server, title: ws.name, role: 'owner' });
+    for (const t of ws.topicNames()) ws.store(t).flush();
+    startSpace(ws);
+    const { invite } = await syncRequest('POST', `/v1/boards/${board.id}/invites`, { role });
+    safeSend('topics', { workspaceId: ws.id });
+    return { board, invite };
+  },
+  /** Members, invites (owner) and live status of a shared project. */
+  async sharing(workspaceId) {
+    const view = shareView(getWs(workspaceId));
+    if (!view) return null;
+    const out = { ...view, members: [], invites: [] };
+    try {
+      out.members = (await syncRequest('GET', `/v1/boards/${view.id}/members`)).members;
+      if (view.role === 'owner') out.invites = (await syncRequest('GET', `/v1/boards/${view.id}/invites`)).invites;
+    } catch (err) {
+      out.error = err.message;
+    }
+    return out;
+  },
+  async createInvite(workspaceId, role = 'editor', expiresInHours = 168) {
+    const view = shareView(getWs(workspaceId));
+    if (!view) throw new Error('This project is not shared.');
+    return (await syncRequest('POST', `/v1/boards/${view.id}/invites`, { role, expiresInHours })).invite;
+  },
+  async revokeInvite(code) {
+    return syncRequest('DELETE', `/v1/invites/${encodeURIComponent(code)}`);
+  },
+  async setMemberRole(workspaceId, userId, role) {
+    const view = shareView(getWs(workspaceId));
+    return syncRequest('PATCH', `/v1/boards/${view.id}/members/${encodeURIComponent(userId)}`, { role });
+  },
+  async removeMember(workspaceId, userId) {
+    const view = shareView(getWs(workspaceId));
+    return syncRequest('DELETE', `/v1/boards/${view.id}/members/${encodeURIComponent(userId)}`);
+  },
+  /** Leave a project someone shared with you; your copy stays as a local workspace. */
+  async leaveShared(workspaceId) {
+    const ws = getWs(workspaceId);
+    const share = shareOf(ws.id);
+    if (!share) throw new Error('This project is not shared.');
+    const s = await syncSession();
+    if (s.user) await syncRequest('DELETE', `/v1/boards/${share.id}/members/${encodeURIComponent(s.user.id)}`).catch(() => {});
+    stopSpace(ws);
+    setShare(ws.id, null);
+    safeSend('topics', { workspaceId: ws.id });
+    return true;
+  },
+  /** Owner: delete the shared project for everyone; your copy stays as a local workspace. */
+  async stopSharing(workspaceId) {
+    const ws = getWs(workspaceId);
+    const share = shareOf(ws.id);
+    if (!share) throw new Error('This project is not shared.');
+    await syncRequest('DELETE', `/v1/boards/${share.id}`);
+    stopSpace(ws);
+    setShare(ws.id, null);
+    safeSend('topics', { workspaceId: ws.id });
+    return true;
+  },
+  /** Join with an invite code: the project appears as its own workspace and syncs live. */
+  async joinWithCode(code) {
+    const c = String(code || '').trim().toUpperCase();
+    if (!/^HW-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(c)) throw new Error('Invite codes look like HW-7K3P-Q9XM.');
+    const s = await syncSession();
+    if (!s.token) throw Object.assign(new Error('Sign in to Sync first.'), { code: 'SIGNED_OUT' });
+    const { board } = await syncRequest('POST', `/v1/invites/${c}/accept`);
+    for (const ws of workspaces.values()) {
+      const sh = shareOf(ws.id);
+      if (sh && sh.id === board.id) return { workspaceId: ws.id, existed: true };
+    }
+    const id = `shared-${board.id}`.toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 40);
+    const dir = path.join(vice.dataDir, 'shared', board.id.replace(/[^A-Za-z0-9_-]/g, ''));
+    fs.mkdirSync(dir, { recursive: true });
+    const ws = new Workspace({ id, name: board.title || 'Shared project', dir }, wsHooks());
+    ws.joined = true;
+    workspaces.set(id, ws);
+    persistWorkspaces();
+    setShare(id, { id: board.id, server: s.server, title: board.title, role: board.role, joined: true });
+    startSpace(ws);
+    safeSend('topics', { workspaceId: id });
+    return { workspaceId: id, role: board.role };
   },
   async addWorkspace() {
     const r = await dialog.showOpenDialog({ title: 'Pick a game project (boards go to its vice-board folder) or a folder with .canvas files', properties: ['openDirectory'] });
@@ -192,6 +407,7 @@ const api = {
   removeWorkspace(id) {
     if (id === PERSONAL_ID) throw new Error('The Personal workspace cannot be removed');
     const ws = getWs(id);
+    stopSpace(ws);
     ws.close();
     workspaces.delete(id);
     persistWorkspaces();
@@ -677,6 +893,7 @@ const tools = {
       topic = ws.createTopic(r.name, 'blank');
       created = true;
     }
+    assertWritable(ws);
     const store = ws.store(topic);
     const ops = [];
     const added = [];
@@ -695,6 +912,7 @@ const tools = {
 
   update(args = {}, meta = {}) {
     const { ws, topic } = resolveTopic(args);
+    assertWritable(ws);
     const store = ws.store(topic);
     const n = store.node(String(args.id || ''));
     if (!n) throw new Error(`No card ${args.id} in ${topic}`);
@@ -734,6 +952,7 @@ const tools = {
 
   link(args = {}, meta = {}) {
     const { ws, topic } = resolveTopic(args);
+    assertWritable(ws);
     const store = ws.store(topic);
     for (const id of [args.from, args.to]) if (!store.node(String(id || ''))) throw new Error(`No card ${id} in ${topic}`);
     const edge = { fromNode: String(args.from), toNode: String(args.to) };
@@ -761,16 +980,27 @@ async function registerTools() {
 
 loadWorkspaces();
 registerTools();
+startAllSpaces();
+
+// The Sync module tells us when the user signs in or out: reconnect or pause the live links.
+vice.exports.handle('sync:session-changed', (ctx) => {
+  if (!ctx || ctx.from !== 'sync') return false;
+  for (const ws of workspaces.values()) if (shareOf(ws.id)) startSpace(ws);
+  safeSend('features', { agentTools: avail('agent-tools'), activity: activityAvailable(), sync: avail('sync') });
+  return true;
+});
 if (typeof vice.on === 'function') {
   vice.on('modules-change', () => {
     registerTools();
-    safeSend('features', { agentTools: avail('agent-tools'), activity: activityAvailable() });
+    safeSend('features', { agentTools: avail('agent-tools'), activity: activityAvailable(), sync: avail('sync') });
+    if (avail('sync')) for (const ws of workspaces.values()) if (shareOf(ws.id) && !spaces.has(ws.id)) startSpace(ws);
   });
 }
 if (app && typeof app.on === 'function') {
   app.on('before-quit', () => {
+    for (const sp of spaces.values()) sp.close();
     for (const ws of workspaces.values()) ws.flushAll();
   });
 }
 
-module.exports = { api, tools, TOOLS, workspaces }; // for tests
+module.exports = { api, tools, TOOLS, workspaces, spaces }; // for tests

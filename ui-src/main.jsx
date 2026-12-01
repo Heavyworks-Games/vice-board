@@ -6,6 +6,7 @@ import './styles.css';
 import { api, on, inVice, setToast, toast } from './api.js';
 import { Board } from './board.jsx';
 import { ListView } from './list.jsx';
+import { ShareModal, SharingModal, JoinModal, People, statusLabel } from './share.jsx';
 
 const ICON = {
   note: 'M5 3h10l4 4v14H5z M15 3v4h4',
@@ -23,6 +24,7 @@ const ICON = {
   more: 'M5 12h.01 M12 12h.01 M19 12h.01',
   trash: 'M4 7h16 M9 7V4h6v3 M6 7l1 13h10l1-13',
   edit: 'M4 20h4L19 9l-4-4L4 16z',
+  share: 'M18 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M6 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M18 22a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M8.6 13.5l6.8 4 M15.4 6.5l-6.8 4',
   x: 'M6 6l12 12 M18 6L6 18',
 };
 const Icon = ({ name, size = 15 }) => (
@@ -179,6 +181,13 @@ function App() {
         later();
       }),
       on('topics', later),
+      on('sync-status', (p) => {
+        const s = selRef.current;
+        if (s && p.workspaceId === s.workspaceId) {
+          setData((d) => (d && d.shared ? { ...d, shared: { ...d.shared, status: p.status, role: p.role, people: p.people || [] } } : d));
+        }
+        later();
+      }),
       on('features', later),
       on('focus-topic', (p) => openTopic(p.workspaceId, p.topic)),
     ];
@@ -187,6 +196,7 @@ function App() {
 
   const ws = st && sel ? st.workspaces.find((w) => w.id === sel.workspaceId) : null;
   const unseen = data ? data.nodes.filter((n) => n.vice && n.vice.seen === false).length : 0;
+  const readOnly = !!(data && data.shared && !['owner', 'editor'].includes(data.shared.role));
   const ask = useCallback((opts) => new Promise((resolve) => setModal({ kind: 'ask', ...opts, resolve })), []);
 
   const groupOf = useCallback(
@@ -226,19 +236,35 @@ function App() {
             <span className="brand-mark" />
             Board
           </span>
-          <button className="icon-btn" title="Add a project or a folder with .canvas files" onClick={addWorkspace}>
-            <Icon name="plus" />
-          </button>
+          <span className="side-head-actions">
+            <button className="join-btn" title="Join a project with an invite code" onClick={() => setModal({ kind: 'join' })}>
+              Join
+            </button>
+            <button className="icon-btn" title="Add a project or a folder with .canvas files" onClick={addWorkspace}>
+              <Icon name="plus" />
+            </button>
+          </span>
         </div>
         <div className="side-scroll">
           {st.workspaces.map((w) => (
             <section key={w.id} className="ws">
               <div className="ws-head" title={w.dir}>
                 <span className="ws-name">{w.name}</span>
+                {w.shared && (
+                  <button className={`ws-live s-${w.shared.status}`} title={`Shared · ${statusLabel(w.shared.status)} — people, invites, roles`} onClick={() => setModal({ kind: 'sharing', workspace: w })}>
+                    <span className="dot" />
+                    {w.shared.people && w.shared.people.length ? w.shared.people.length + 1 : ''}
+                  </button>
+                )}
                 <span className="ws-actions">
                   <button className="icon-btn sm" title="New board" onClick={() => setModal({ kind: 'new', workspace: w })}>
                     <Icon name="plus" size={13} />
                   </button>
+                  {!w.shared && (
+                    <button className="icon-btn sm" title="Share this project with your team" onClick={() => setModal({ kind: 'share', workspace: w })}>
+                      <Icon name="share" size={13} />
+                    </button>
+                  )}
                   <button className="icon-btn sm" title="Open folder" onClick={() => api('openFolder', w.id).catch(() => {})}>
                     <Icon name="folder" size={13} />
                   </button>
@@ -339,6 +365,14 @@ function App() {
                     {sel.topic}
                   </h1>
                 )}
+                {data.shared && (
+                  <button className={`share-chip s-${data.shared.status}`} title="Project sharing: people, invites, roles" onClick={() => setModal({ kind: 'sharing', workspace: ws })}>
+                    <span className="dot" />
+                    {data.shared.status === 'online' ? 'Live' : statusLabel(data.shared.status).split(' — ')[0]}
+                    {readOnly && <span className="ro">· view only</span>}
+                    <People people={data.shared.people} />
+                  </button>
+                )}
                 {unseen > 0 && (
                   <button className="ai-chip big" title="Cards an AI agent changed that you haven't looked at" onClick={() => api('markSeen', ws.id, sel.topic, null).catch(() => {})}>
                     {unseen} AI edit{unseen === 1 ? '' : 's'} · mark seen
@@ -355,6 +389,7 @@ function App() {
                   </button>
                 </div>
                 <span className="sep" />
+                <fieldset className="tools-set" disabled={readOnly}>
                 <button className="tool" onClick={() => add('note')} title="Note (N)">
                   <Icon name="note" /> Note
                 </button>
@@ -392,11 +427,12 @@ function App() {
                 >
                   <Icon name="link" />
                 </button>
+                </fieldset>
                 <span className="sep" />
-                <button className="tool" disabled={!data.canUndo} onClick={() => api('undo', ws.id, sel.topic).catch(() => {})} title="Undo (Ctrl+Z)">
+                <button className="tool" disabled={!data.canUndo || readOnly} onClick={() => api('undo', ws.id, sel.topic).catch(() => {})} title="Undo (Ctrl+Z)">
                   <Icon name="undo" />
                 </button>
-                <button className="tool" disabled={!data.canRedo} onClick={() => api('redo', ws.id, sel.topic).catch(() => {})} title="Redo (Ctrl+Y)">
+                <button className="tool" disabled={!data.canRedo || readOnly} onClick={() => api('redo', ws.id, sel.topic).catch(() => {})} title="Redo (Ctrl+Y)">
                   <Icon name="redo" />
                 </button>
                 <div className="more-wrap" onMouseDown={(e) => e.stopPropagation()}>
@@ -405,6 +441,16 @@ function App() {
                   </button>
                   {menuOpen && (
                     <div className="menu" role="menu">
+                      <button
+                        role="menuitem"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          setModal({ kind: data.shared ? 'sharing' : 'share', workspace: ws });
+                        }}
+                      >
+                        {data.shared ? 'Project sharing…' : 'Share project…'}
+                      </button>
+                      <div className="menu-sep" />
                       <button
                         role="menuitem"
                         onClick={async () => {
@@ -464,7 +510,7 @@ function App() {
             {data.loadError && <div className="warn-bar">This file was changed outside Board and can't be read right now ({data.loadError}). Showing the last good version.</div>}
             {view === 'canvas' ? (
               <ReactFlowProvider key={`${ws.id}/${sel.topic}`}>
-                <Board ws={ws} topic={sel.topic} data={data} ask={ask} focusId={focusId} onFocused={() => setFocusId(null)} />
+                <Board ws={ws} topic={sel.topic} data={data} ask={ask} focusId={focusId} onFocused={() => setFocusId(null)} readOnly={readOnly} />
               </ReactFlowProvider>
             ) : (
               <ListView
@@ -491,6 +537,44 @@ function App() {
             if (name) {
               await refresh();
               openTopic(w.id, name);
+            }
+          }}
+        />
+      )}
+      {modal && modal.kind === 'share' && modal.workspace && (
+        <ShareModal
+          ws={modal.workspace}
+          onClose={() => setModal(null)}
+          onShared={async () => {
+            await refresh();
+            if (sel && sel.workspaceId === modal.workspace.id) openTopic(sel.workspaceId, sel.topic);
+          }}
+        />
+      )}
+      {modal && modal.kind === 'sharing' && modal.workspace && (
+        <SharingModal
+          ws={modal.workspace}
+          onClose={() => setModal(null)}
+          onLeft={async () => {
+            await refresh();
+            if (sel && sel.workspaceId === modal.workspace.id) openTopic(sel.workspaceId, sel.topic);
+          }}
+        />
+      )}
+      {modal && modal.kind === 'join' && (
+        <JoinModal
+          onClose={() => setModal(null)}
+          onJoined={async (r) => {
+            // the boards arrive a moment after joining; open the first one when it is there
+            for (let i = 0; i < 40; i++) {
+              const s = await api('state').catch(() => null);
+              if (s) setSt(s);
+              const w = s && s.workspaces.find((x) => x.id === r.workspaceId);
+              if (w && w.topics.length) {
+                openTopic(w.id, w.topics[0].name);
+                return;
+              }
+              await new Promise((res) => setTimeout(res, 250));
             }
           }}
         />

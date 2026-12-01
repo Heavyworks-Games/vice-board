@@ -19,6 +19,9 @@ agents (Claude Code, Codex, Antigravity) work on the same boards.
 - **Plain files in your project:** each board is a [JSON Canvas](https://jsoncanvas.org) file in
   `<project>/vice-board/`, with pasted images in `vice-board/assets/`. Commit them with your game,
   open them in Obsidian, read them with any tool.
+- **Share a whole project with your team** (with the [Sync](https://github.com/Heavyworks-Games/vice-sync-module)
+  module): every board in it syncs live, AI agents included, with invite codes and roles (can
+  edit / can view). Shared projects keep working offline and merge when you are back.
 - Colors follow your Vice theme.
 
 ## Use
@@ -46,6 +49,27 @@ agents (Claude Code, Codex, Antigravity) work on the same boards.
 | Move a group | Drag its empty area: the cards inside move with it |
 
 Deleting a board moves its file to `vice-board/.trash/`; nothing is deleted from disk.
+
+## Sharing a project
+
+A whole project is shared: every board in it (GDD, Bugs, …) and every board added later.
+
+1. Install **Sync** and sign in with GitHub.
+2. Hover the project in the sidebar and click the share icon (or **⋯ → Share project…** on any of
+   its boards), and pick what people with the code can do. You get a code like `HW-7K3P-Q9XM`
+   (valid 7 days; make more in the sharing panel).
+3. Your team clicks **Join** at the top of the sidebar and enters the code. The project appears
+   in their sidebar with all its boards.
+
+Everyone edits live: new boards, renames, cards, screenshots, and their AI agents' changes. The
+project shows a **Live** badge with how many people are in it. Owners change roles, remove
+people, revoke codes or **stop sharing** (everyone keeps a local copy). People who can only view
+see changes live but cannot change anything, and neither can their agents.
+
+Your boards stay normal `.canvas` files in the project; `vice-board/.vice-sync/` keeps the sync
+state, so offline edits (and edits from git while Vice was closed) merge when you reconnect. A
+board someone moves to the trash goes to everyone's `.trash` folder; nothing is deleted from
+disk. Screenshots are uploaded once (content-addressed) and downloaded by the others.
 
 ## Agent tools
 
@@ -76,6 +100,8 @@ an agent editing the file directly) are picked up automatically.
 npm install          # dev dependencies (React, React Flow, esbuild)
 npm run build:ui     # bundles ui-src/ into ui/dist (committed; Vice does not build modules)
 npm test             # backend tests with a fake Vice API
+# sharing against a local vice-sync (wrangler dev with test users):
+#   $env:VICE_SYNC_TEST_SERVER = "http://127.0.0.1:8799"; npm run test:sync
 ```
 
 In Vice: Module Library → **Load local folder**. See [DESIGN.md](DESIGN.md) for the architecture.

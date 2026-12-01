@@ -97,8 +97,9 @@ the agent's terminal, marks the card "edited by AI", and can be undone in one cl
 
 ## Later
 
-- `relay` module: Yjs sync through a server (HeavyWorks server by default, or your own VPS),
-  GitHub login, invite links with roles (owner / editor / commenter / viewer), presence.
+- ~~Sharing~~: done in 0.3.0 through the Sync module and the vice-sync server (Cloudflare):
+  one Yjs document per shared project (all its boards), GitHub sign-in, invite codes with roles,
+  presence. See `lib/shared.js`.
 - Quick capture: hotkey that grabs a screenshot of the game window into "Bugs".
 - Comments and mentions; due-date reminders.
 - AI memory layer on top of boards (knowledge graph the user can see and edit).

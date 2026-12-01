@@ -1207,3 +1207,254 @@ button:disabled {
   margin: 4px 2px;
   background: var(--border);
 }
+
+/* ------------------------------------------------------------------ sharing */
+.share-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px 0 9px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text2);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  white-space: nowrap;
+}
+.share-chip:hover {
+  background: color-mix(in srgb, var(--text) 13%, transparent);
+}
+.share-chip .ro {
+  color: var(--muted);
+  font-weight: 500;
+}
+.share-chip .dot,
+.share-status .dot,
+.b-share {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex-shrink: 0;
+}
+.share-chip.s-online,
+.share-status .s-online {
+  color: var(--success);
+}
+.s-online.dot,
+.share-chip.s-online .dot,
+.topic-badges > .b-share.s-online {
+  background: var(--success);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 22%, transparent);
+}
+.topic-badges > .b-share {
+  min-width: 8px;
+  width: 8px;
+  height: 8px;
+  padding: 0;
+}
+.share-chip.s-removed,
+.share-chip.s-deleted,
+.share-chip.s-signed-out {
+  color: var(--danger);
+}
+.people {
+  display: inline-flex;
+  margin-left: 2px;
+}
+.person {
+  width: 18px;
+  height: 18px;
+  margin-left: -4px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #fff;
+  box-shadow: 0 0 0 2px var(--panel);
+}
+.person.more {
+  background: var(--hover);
+  color: var(--text2);
+}
+.tools-set {
+  display: contents;
+}
+.modal.wide {
+  width: min(680px, calc(100vw - 40px));
+}
+.modal-text {
+  margin: 0 0 12px;
+  color: var(--text2);
+  line-height: 1.55;
+}
+.hint {
+  color: var(--muted);
+  font-size: 12px;
+}
+.warn-text {
+  color: var(--danger);
+}
+.field-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 6px 0 10px;
+}
+.field-row select,
+.share-table select {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 5px 8px;
+}
+.invite-code {
+  display: inline-block;
+  margin: 4px 0 8px;
+  padding: 8px 14px;
+  border-radius: 9px;
+  border: 1px dashed var(--border-strong);
+  background: var(--elevated);
+  font: 650 18px/1 'Cascadia Code', Consolas, monospace;
+  letter-spacing: 0.1em;
+  cursor: copy;
+}
+.share-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--elevated);
+  font-weight: 600;
+}
+.share-status .grow,
+.grow {
+  flex: 1;
+}
+.share-sec {
+  margin-top: 16px;
+}
+.share-sec h3 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.share-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.share-table td {
+  padding: 7px 4px;
+  border-bottom: 1px solid var(--border);
+}
+.share-table .right {
+  text-align: right;
+}
+.who {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.av {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+}
+.av.ph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+}
+.mono {
+  font-family: 'Cascadia Code', Consolas, monospace;
+}
+button.link {
+  color: var(--accent);
+}
+button.link.danger,
+.danger-text {
+  color: var(--danger);
+}
+.btn.danger {
+  border-color: transparent;
+  background: var(--danger);
+  color: #fff;
+}
+.btn.ghost {
+  background: transparent;
+  border-color: transparent;
+}
+.buttons.spread {
+  justify-content: space-between;
+  align-items: center;
+}
+.confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text2);
+  font-size: 12.5px;
+}
+
+.side-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.join-btn {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.join-btn:hover {
+  filter: brightness(1.15);
+}
+.ws-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 99px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+.ws-live .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.ws-live.s-online {
+  color: var(--success);
+}
+.ws-live.s-online .dot {
+  background: var(--success);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 22%, transparent);
+}
+.ws-head {
+  justify-content: flex-start;
+}
+.ws-head .ws-actions {
+  margin-left: auto;
+}

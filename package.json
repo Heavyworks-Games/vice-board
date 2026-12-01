@@ -1,6 +1,6 @@
 {
   "name": "vice-board",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "license": "UNLICENSED",
   "description": "Board module for Vice: design boards, bugs and tasks for people and AI agents.",
@@ -8,6 +8,7 @@
   "main": "backend.js",
   "scripts": {
     "test": "node --test",
+    "test:sync": "node --test test/shared.integration.test.js test/share.e2e.test.js",
     "build:ui": "node ui-src/build.mjs"
   },
   "engines": {
@@ -18,5 +19,11 @@
     "esbuild": "^0.28.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
+  },
+  "dependencies": {
+    "lib0": "^0.2.120",
+    "ws": "^8.18.3",
+    "y-protocols": "^1.0.7",
+    "yjs": "^13.6.33"
   }
 }
