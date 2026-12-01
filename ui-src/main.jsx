@@ -136,6 +136,64 @@ function App() {
   const [data, setData] = useState(null);
   const [view, setView] = useState('canvas');
   const [modal, setModal] = useState(null);
+  // the project sidebar: width (drag its right edge) and hidden / shown (button, Ctrl+\)
+  const [sideW, setSideW] = useState(() => {
+    try {
+      return Math.min(440, Math.max(180, Number(localStorage.getItem('vice-board:side-w')) || 236));
+    } catch {
+      return 236;
+    }
+  });
+  const [sideHidden, setSideHidden] = useState(() => {
+    try {
+      return localStorage.getItem('vice-board:side-hidden') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleSide = useCallback(() => {
+    setSideHidden((v) => {
+      try {
+        localStorage.setItem('vice-board:side-hidden', v ? '0' : '1');
+      } catch {
+        /* ignore */
+      }
+      return !v;
+    });
+  }, []);
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === '\\') {
+        e.preventDefault();
+        toggleSide();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [toggleSide]);
+  const startSideDrag = (e) => {
+    e.preventDefault();
+    const x0 = e.clientX;
+    const w0 = sideW;
+    let w = w0;
+    const move = (ev) => {
+      w = Math.min(440, Math.max(180, w0 + ev.clientX - x0));
+      setSideW(w);
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      document.body.classList.remove('resizing');
+      try {
+        localStorage.setItem('vice-board:side-w', String(Math.round(w)));
+      } catch {
+        /* ignore */
+      }
+    };
+    document.body.classList.add('resizing');
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+  };
   const [touched, setTouched] = useState(null); // { ids } an agent just changed (flash on the board)
   const [toastMsg, setToastMsg] = useState(null);
   const [focusId, setFocusId] = useState(null);
@@ -429,7 +487,9 @@ function App() {
 
   return (
     <div className="app">
-      <aside className="side">
+      {!sideHidden && (
+      <aside className="side" style={{ width: sideW }}>
+        <div className="side-resizer" onPointerDown={startSideDrag} onDoubleClick={() => (setSideW(236), localStorage.setItem('vice-board:side-w', '236'))} title="Drag to resize · double-click to reset" />
         <div className="proj-head">
           <button className="hub-back" onClick={goHub} title="All projects">
             ← Hub
@@ -489,6 +549,9 @@ function App() {
           <span>Pages</span>
           <button className="icon-btn sm" title="New page" onClick={() => setModal({ kind: 'new', workspace: project })}>
             <Icon name="plus" size={13} />
+          </button>
+          <button className="icon-btn sm side-collapse" onClick={toggleSide} title="Hide the sidebar (Ctrl+\)" aria-label="Hide the sidebar">
+            «
           </button>
         </div>
         <div className="side-scroll">
@@ -636,6 +699,7 @@ function App() {
           </div>
         )}
       </aside>
+      )}
 
       <main className="main">
         {!sel || !data || !ws || sel.workspaceId !== project.id ? (
@@ -651,6 +715,11 @@ function App() {
         ) : (
           <>
             <header className="bar">
+              {sideHidden && (
+                <button className="side-show" onClick={toggleSide} title="Show the sidebar (Ctrl+\)" aria-label="Show the sidebar">
+                  »
+                </button>
+              )}
               <div className="bar-title">
                 <button className="crumb" onClick={goHub} title="Back to all projects">
                   Hub

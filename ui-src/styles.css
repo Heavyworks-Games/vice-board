@@ -76,6 +76,7 @@ button:disabled {
   overflow: hidden;
 }
 .side {
+  position: relative;
   width: 236px;
   flex-shrink: 0;
   display: flex;
@@ -2195,4 +2196,50 @@ button.crumb:hover {
 }
 .card.k-file {
   --card-color: var(--accent);
+}
+
+/* resizable / collapsible project sidebar */
+.side-resizer {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  bottom: 0;
+  width: 6px;
+  z-index: 20;
+  cursor: col-resize;
+}
+.side-resizer:hover,
+body.resizing .side-resizer {
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+body.resizing {
+  cursor: col-resize;
+  user-select: none;
+}
+.side-collapse {
+  font-size: 14px;
+  line-height: 1;
+  color: var(--muted);
+}
+.side-collapse:hover,
+.side-show:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.side-show {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  margin-right: 6px;
+  border-radius: 7px;
+  color: var(--text2);
+  font-size: 16px;
+  line-height: 1;
+}
+
+.pages-head > span {
+  flex: 1;
+}
+.pages-head .icon-btn + .icon-btn {
+  margin-left: 2px;
 }
