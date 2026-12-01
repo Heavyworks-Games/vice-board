@@ -428,3 +428,93 @@ test('agent tools: changes feed with wait; working badges reach the UI; new grou
   const fit = await docsTool('group', { topic: 'Docs', id: 'Audio', fit: true, label: 'Sound' });
   assert.match(fit, /"Sound"/);
 });
+
+// ---------------------------------------------------------------- 0.5.2: the second agent report
+
+const lay = { agent: 'claude', sessionId: 'lay-1', callId: 'l' };
+const layTool = (name, args) => tool(name, args, lay);
+const nodesOf = async (topic) => (await call('openTopic', wsId, topic)).nodes;
+const box = (n) => ({ x: n.x, y: n.y, r: n.x + n.width, b: n.y + n.height });
+const overlapsBox = (a, b) => a.x < b.r && a.r > b.x && a.y < b.b && a.b > b.y;
+
+test('report 2 #8: board_group creates a missing page', async () => {
+  assert.match(await layTool('group', { topic: 'Food Cart/Layout', groups: [{ label: 'Economy', x: 0, y: 0, width: 600, height: 300 }, { label: 'Orders', x: 0, y: 400, width: 600, height: 300 }] }), /"Economy"[\s\S]*"Orders"/);
+});
+
+test('report 2 #1: moving several groups in one call keeps every card with its own group', async () => {
+  await layTool('add', { topic: 'Layout', cards: [{ text: 'Wallet', group: 'Economy' }, { text: 'Loans', group: 'Economy' }, { text: 'Queue', group: 'Orders' }] });
+  const n0 = await nodesOf('Layout');
+  const eco = n0.find((n) => n.label === 'Economy');
+  const ord = n0.find((n) => n.label === 'Orders');
+  // Economy moves down onto Orders' old place, Orders moves away: Economy's cards must not follow Orders
+  await layTool('layout', { topic: 'Layout', moves: [{ id: eco.id, dy: 400 }, { id: ord.id, dx: 1000 }], pushApart: false });
+  const n1 = await nodesOf('Layout');
+  const at = (t) => n1.find((n) => n.text === t);
+  assert.equal(at('Wallet').y, n0.find((n) => n.text === 'Wallet').y + 400);
+  assert.equal(at('Wallet').x, n0.find((n) => n.text === 'Wallet').x, 'Wallet did not go with Orders');
+  assert.equal(at('Loans').x, n0.find((n) => n.text === 'Loans').x);
+  assert.equal(at('Queue').x, n0.find((n) => n.text === 'Queue').x + 1000, 'Queue went with Orders');
+  // back
+  await layTool('layout', { topic: 'Layout', moves: [{ id: eco.id, dy: -400 }, { id: ord.id, dx: -1000 }], pushApart: false });
+});
+
+test('report 2 #2 / #4: fitText grows the group around the card; the card keeps moving with its group', async () => {
+  const long = '# Day loop\n' + Array.from({ length: 60 }, (_, i) => `- step ${i + 1}: something happens in the day loop`).join('\n');
+  const r = await layTool('add', { topic: 'Layout', cards: [{ text: long, group: 'Economy', height: 120 }] });
+  const id = /- note (\w+) @/.exec(r)[1];
+  await layTool('layout', { topic: 'Layout', moves: [{ id, fitText: true }] });
+  let ns = await nodesOf('Layout');
+  const card = ns.find((n) => n.id === id);
+  const eco = ns.find((n) => n.label === 'Economy');
+  assert.ok(card.height > 1000, `tall card (${card.height}px), no 900px cap`);
+  assert.ok(card.y + card.height <= eco.y + eco.height, 'the group grew around it');
+  // the grown group pushed Orders out of the way
+  const ord = ns.find((n) => n.label === 'Orders');
+  assert.ok(!overlapsBox(box(eco), box(ord)), 'Orders moved away instead of being overlapped');
+  // a card that sticks out past the border still belongs to the group
+  await layTool('update', { topic: 'Layout', id, height: card.height + 400 });
+  ns = await nodesOf('Layout');
+  const eco2 = ns.find((n) => n.label === 'Economy');
+  const before = ns.find((n) => n.id === id);
+  await layTool('layout', { topic: 'Layout', moves: [{ id: eco2.id, dx: 50 }] });
+  const after = (await nodesOf('Layout')).find((n) => n.id === id);
+  assert.equal(after.x, before.x + 50, 'the oversized card moved with its group');
+  // the snapshot agrees with the size fitText picked
+  const snap = await layTool('snapshot', { topic: 'Layout' });
+  const text = snap.content[0].text;
+  assert.doesNotMatch(text, new RegExp(`Card ${id} .*text needs`), 'no overflow warning for the fitted card');
+});
+
+test('report 2 #3 / #5: arrange and moving a card into a group push overlapping neighbour groups away', async () => {
+  const r = await layTool('add', { topic: 'Layout', cards: Array.from({ length: 6 }, (_, i) => ({ text: `Order card ${i}`, group: 'Orders' })) });
+  assert.match(r, /Added 6 cards/);
+  await layTool('layout', { topic: 'Layout', arrange: { group: 'Orders', mode: 'column' } });
+  const ns = await nodesOf('Layout');
+  const groups = ns.filter((n) => n.type === 'group' && !(n.vice && n.vice.archived));
+  for (const a of groups) for (const b of groups) if (a !== b && a.label !== 'Loans' && b.label !== 'Loans') assert.ok(!overlapsBox(box(a), box(b)) || a.label === b.label, `${a.label} / ${b.label} don't overlap`);
+  const read = await layTool('read', { topic: 'Layout', geometry: true });
+  assert.doesNotMatch(read, /groups overlap/);
+  // move a card into Economy: placed inside, the group grows, no group overlap afterwards
+  const loose = /- note (\w+) @/.exec(await layTool('add', { topic: 'Layout', text: 'Loose card', x: 3000, y: 3000 }))[1];
+  await layTool('update', { topic: 'Layout', id: loose, group: 'Economy' });
+  const ns2 = await nodesOf('Layout');
+  const eco = ns2.find((n) => n.label === 'Economy');
+  const c = ns2.find((n) => n.id === loose);
+  assert.ok(c.x >= eco.x && c.y >= eco.y && c.x + c.width <= eco.x + eco.width && c.y + c.height <= eco.y + eco.height, 'inside Economy');
+  assert.doesNotMatch(await layTool('read', { topic: 'Layout', geometry: true }), /groups overlap/);
+});
+
+test('report 2 #7: a nested group leaves room for its label inside the parent', async () => {
+  await layTool('group', { topic: 'Layout', groups: [{ label: 'Credit', parent: 'Economy' }] });
+  const ns = await nodesOf('Layout');
+  const eco = ns.find((n) => n.label === 'Economy');
+  const credit = ns.find((n) => n.label === 'Credit');
+  assert.ok(credit.y - eco.y >= 30, `label room (${credit.y - eco.y}px)`);
+});
+
+test('report 2 #6: exported card headings sit below their group heading', async () => {
+  await layTool('add', { topic: 'Layout', text: '# Wallet rules\nNo debt.', group: 'Economy' });
+  const md = await layTool('export', { topic: 'Layout' });
+  assert.match(md, /## Economy\n[\s\S]*### Wallet rules/);
+  assert.doesNotMatch(md, /^# Wallet rules/m);
+});

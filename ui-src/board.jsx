@@ -8,7 +8,10 @@ let lastCopy = null; // cards copied in this tab (also put on the system clipboa
 
 const rid = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
 
-const inside = (n, g) => n.x >= g.x && n.y >= g.y && n.x + n.width <= g.x + g.width && n.y + n.height <= g.y + g.height;
+// a card belongs to a group when it is inside it, or its top-left corner is (it grew past the border)
+const inside = (n, g) =>
+  (n.x >= g.x && n.y >= g.y && n.x + n.width <= g.x + g.width && n.y + n.height <= g.y + g.height) ||
+  (!(n.type === 'group' && n.width * n.height >= g.width * g.height) && n.x >= g.x && n.y >= g.y && n.x < g.x + g.width && n.y < g.y + g.height);
 
 function childrenOf(nodes, group) {
   return nodes.filter((n) => n.id !== group.id && inside(n, group));

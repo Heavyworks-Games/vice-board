@@ -1,6 +1,6 @@
 {
   "name": "vice-board",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "private": true,
   "license": "UNLICENSED",
   "description": "Board module for Vice: design boards, bugs and tasks for people and AI agents.",
