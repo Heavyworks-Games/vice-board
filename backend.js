@@ -13,10 +13,14 @@ const { outline, summary, oneLine } = require('./lib/outline');
 const { place, sizeForText, overlaps } = require('./lib/layout');
 const { Workspace, BOARD_DIR } = require('./lib/workspace');
 const { TEMPLATES } = require('./lib/templates');
+const { toMarkdown } = require('./lib/export');
 
 const PERSONAL_ID = 'personal';
 const MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', svg: 'image/svg+xml', avif: 'image/avif' };
 const MAX_ASSET_BYTES = 25 * 1024 * 1024;
+const MAX_INLINE_IMAGES = 6;
+const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024;
+const MAX_BATCH = 50;
 
 // ------------------------------------------------------------------------------ settings
 
@@ -236,6 +240,62 @@ const api = {
     if (!/^https?:\/\//i.test(String(url || ''))) throw new Error('Only http(s) links can be opened');
     return shell.openExternal(String(url));
   },
+  /** Undo every change agents made on this board (all sessions), newest first. */
+  undoAgents(workspaceId, topic) {
+    const store = getWs(workspaceId).store(topic);
+    let n = 0;
+    while (store.undo({ kind: 'agent' })) n++;
+    return n;
+  },
+  /** The board as Markdown for people (Discord, docs). Image links point at the files on disk. */
+  markdown(workspaceId, topic) {
+    const ws = getWs(workspaceId);
+    const store = ws.store(topic);
+    return toMarkdown(store, { title: topic, assetLink: (rel) => 'file:///' + ws.resolveAsset(rel).replace(/\\/g, '/').replace(/ /g, '%20') });
+  },
+  /**
+   * Paste cards copied from this or another board: new ids, links between the copied cards kept,
+   * images from another workspace copied into this one, centered on `at` when given.
+   */
+  pasteCards(workspaceId, topic, payload = {}, at = null) {
+    const ws = getWs(workspaceId);
+    const src = payload.workspaceId ? workspaces.get(payload.workspaceId) : null;
+    const nodes = (Array.isArray(payload.nodes) ? payload.nodes : []).slice(0, 500);
+    if (!nodes.length) throw new Error('Nothing to paste');
+    const store = ws.store(topic);
+    const ids = new Map(nodes.map((n) => [n.id, C.newId()]));
+    const minX = Math.min(...nodes.map((n) => n.x));
+    const minY = Math.min(...nodes.map((n) => n.y));
+    const maxX = Math.max(...nodes.map((n) => n.x + n.width));
+    const maxY = Math.max(...nodes.map((n) => n.y + n.height));
+    const dx = at && Number.isFinite(at.x) ? Math.round(at.x - (minX + maxX) / 2) : 40;
+    const dy = at && Number.isFinite(at.y) ? Math.round(at.y - (minY + maxY) / 2) : 40;
+    const moveAsset = (rel) => {
+      if (!rel || !src || src.id === ws.id) return rel;
+      try {
+        return ws.importAsset(topic, src.resolveAsset(rel));
+      } catch {
+        return rel;
+      }
+    };
+    const ops = [];
+    for (const n of nodes) {
+      const copy = { ...n, id: ids.get(n.id), x: Math.round(n.x + dx), y: Math.round(n.y + dy) };
+      if (copy.type === 'file') copy.file = moveAsset(copy.file);
+      if (copy.vice) {
+        copy.vice = { ...copy.vice };
+        delete copy.vice.seen;
+        delete copy.vice.createdAt;
+        if (Array.isArray(copy.vice.images)) copy.vice.images = copy.vice.images.map(moveAsset);
+      }
+      ops.push({ op: 'addNode', node: copy });
+    }
+    for (const e of Array.isArray(payload.edges) ? payload.edges : []) {
+      if (ids.has(e.fromNode) && ids.has(e.toNode)) ops.push({ op: 'addEdge', edge: { ...e, id: C.newId(), fromNode: ids.get(e.fromNode), toNode: ids.get(e.toNode) } });
+    }
+    store.apply(ops, { kind: 'user' }, { label: 'Paste' });
+    return [...ids.values()];
+  },
   setSettings(patch) {
     const s = saveSettings({ showActivity: patch && patch.showActivity !== false });
     return { showActivity: s.showActivity };
@@ -395,6 +455,49 @@ if (typeof vice.on === 'function') {
   });
 }
 
+/**
+ * One card for board_add: validates, places it (after the cards already queued in `ops`) and
+ * queues its ops. Returns { kind, node, group }.
+ */
+function buildCard(ws, topic, store, args, ops) {
+  const kind = String(args.kind || 'note');
+  if (!['note', 'bug', 'task', 'link'].includes(kind)) throw new Error('kind is one of: note, bug, task, link');
+  const pendingNodes = () => store.nodes.concat(ops.filter((o) => o.op === 'addNode').map((o) => o.node));
+  const pendingGroup = (g) => {
+    if (!g) return g;
+    const grown = ops.filter((o) => o.op === 'updateNode' && o.id === g.id).pop();
+    return grown ? { ...g, ...grown.patch } : g;
+  };
+  const group = pendingGroup(findGroup(store, args.group));
+  let node;
+  if (kind === 'link') {
+    const url = String(args.url || '').trim();
+    if (!/^https?:\/\//i.test(url)) throw new Error('url must start with http:// or https://');
+    node = { type: 'link', url, width: 300, height: 160 };
+  } else {
+    const text = cardText(args);
+    const size = sizeForText(text, kind);
+    node = { type: 'text', text, ...size, vice: viceFields(args, kind) };
+  }
+  if (args.image) {
+    const rel = ws.importAsset(topic, args.image);
+    if (kind === 'bug' || kind === 'task') {
+      node.vice = { ...(node.vice || {}), images: [rel] };
+      node.height = Math.max(node.height, 260);
+    } else {
+      const pos = place(pendingNodes(), { width: 360, height: 220, group });
+      ops.push({ op: 'addNode', node: { id: C.newId(), type: 'file', file: rel, x: pos.x, y: pos.y, width: 360, height: 220 } });
+      if (group && pos.groupHeight) ops.push({ op: 'updateNode', id: group.id, patch: { height: pos.groupHeight } });
+    }
+  }
+  const g2 = pendingGroup(group);
+  const pos = place(pendingNodes(), { width: node.width, height: node.height, group: g2 });
+  node = { id: C.newId(), ...node, x: pos.x, y: pos.y };
+  ops.push({ op: 'addNode', node });
+  if (g2 && pos.groupHeight) ops.push({ op: 'updateNode', id: g2.id, patch: { height: pos.groupHeight } });
+  return { kind, node, group: g2 };
+}
+
 const TOOLS = [
   {
     name: 'topics',
@@ -412,6 +515,7 @@ const TOOLS = [
         kinds: { type: 'array', items: { type: 'string', enum: ['note', 'image', 'file', 'link', 'bug', 'task'] } },
         status: { type: 'array', items: { type: 'string', enum: ['open', 'fixed', 'wontfix', 'todo', 'doing', 'done'] } },
         full: { type: 'boolean', description: 'Full card text (default: first 280 characters).' },
+        images: { type: 'boolean', description: 'Also return up to 6 screenshots inline (if you cannot open files).' },
       },
       required: ['topic'],
     },
@@ -432,11 +536,12 @@ const TOOLS = [
   {
     name: 'add',
     description:
-      'Add a card to a board (created if missing): note, bug or task (Markdown text, first line = title) or link. Placed automatically, optionally in a group. Attach an image file with image.',
+      'Add cards to a board (created if missing): note, bug or task (Markdown, first line = title) or link, placed automatically, optionally in a group, with an image file. Several at once: cards[].',
     inputSchema: {
       type: 'object',
       properties: {
         topic: { type: 'string' },
+        cards: { type: 'array', maxItems: 50, items: { type: 'object' }, description: 'Several cards, each with the fields below (kind, text, group, ...).' },
         kind: { type: 'string', enum: ['note', 'bug', 'task', 'link'] },
         text: { type: 'string', description: 'Markdown. For a link: an optional caption.' },
         url: { type: 'string', description: 'For kind=link.' },
@@ -447,7 +552,7 @@ const TOOLS = [
         due: { type: 'string' },
         image: { type: 'string', description: 'Absolute path of an image to attach (copied into the board).' },
       },
-      required: ['topic', 'kind'],
+      required: ['topic'],
     },
   },
   {
@@ -494,7 +599,7 @@ const tools = {
   read(args = {}) {
     const { ws, topic } = resolveTopic(args);
     const store = ws.store(topic);
-    return outline(store, {
+    const text = outline(store, {
       dir: ws.dir,
       name: `${ws.name} / ${topic}`,
       file: path.join(ws.dir, `${topic}.canvas`),
@@ -502,6 +607,39 @@ const tools = {
       kinds: Array.isArray(args.kinds) && args.kinds.length ? args.kinds : null,
       statuses: Array.isArray(args.status) && args.status.length ? args.status : null,
     });
+    if (!args.images) return text;
+    // screenshots of the cards the outline shows, inline, so any agent can see them
+    const kinds = Array.isArray(args.kinds) && args.kinds.length ? args.kinds : null;
+    const statuses = Array.isArray(args.status) && args.status.length ? args.status : null;
+    const rels = [];
+    for (const n of [...store.nodes].sort((a, b) => a.y - b.y || a.x - b.x)) {
+      const k = C.kindOf(n);
+      if (kinds && !kinds.includes(k) && !(k === 'image' && kinds.includes('image'))) continue;
+      if (statuses && !statuses.includes((n.vice || {}).status)) continue;
+      if (k === 'image') rels.push(n.file);
+      for (const p of (n.vice && Array.isArray(n.vice.images) ? n.vice.images : [])) rels.push(p);
+    }
+    const content = [{ type: 'text', text }];
+    let skipped = 0;
+    for (const rel of rels) {
+      if (content.length > MAX_INLINE_IMAGES) {
+        skipped++;
+        continue;
+      }
+      try {
+        const abs = ws.resolveAsset(rel);
+        const ext = path.extname(abs).slice(1).toLowerCase();
+        if (!MIME[ext] || ext === 'svg' || fs.statSync(abs).size > MAX_INLINE_IMAGE_BYTES) {
+          skipped++;
+          continue;
+        }
+        content.push({ type: 'text', text: `Image ${rel}:` }, { type: 'image', data: fs.readFileSync(abs).toString('base64'), mimeType: MIME[ext] });
+      } catch {
+        skipped++;
+      }
+    }
+    if (skipped) content.push({ type: 'text', text: `${skipped} more image(s) not inlined (too many or too large); open them by path.` });
+    return { content };
   },
 
   search(args = {}) {
@@ -527,6 +665,10 @@ const tools = {
   },
 
   add(args = {}, meta = {}) {
+    const list = Array.isArray(args.cards) ? args.cards : [args];
+    if (!list.length) throw new Error('cards is empty');
+    if (list.length > MAX_BATCH) throw new Error(`At most ${MAX_BATCH} cards per call`);
+    if (!Array.isArray(args.cards) && !args.kind) throw new Error('kind is required (note, bug, task or link)');
     const r = resolveTopic(args, { mustExist: false });
     const ws = r.ws;
     let topic = r.topic;
@@ -536,38 +678,19 @@ const tools = {
       created = true;
     }
     const store = ws.store(topic);
-    const kind = String(args.kind || 'note');
-    if (!['note', 'bug', 'task', 'link'].includes(kind)) throw new Error('kind is one of: note, bug, task, link');
-    const group = findGroup(store, args.group);
     const ops = [];
-    let node;
-    if (kind === 'link') {
-      const url = String(args.url || '').trim();
-      if (!/^https?:\/\//i.test(url)) throw new Error('url must start with http:// or https://');
-      node = { type: 'link', url, width: 300, height: 160 };
-    } else {
-      const text = cardText(args);
-      const size = sizeForText(text, kind);
-      node = { type: 'text', text, ...size, vice: viceFields(args, kind) };
+    const added = [];
+    for (const card of list) {
+      const one = buildCard(ws, topic, store, { ...card, topic: undefined }, ops);
+      added.push(one);
     }
-    if (args.image) {
-      const rel = ws.importAsset(topic, args.image);
-      if (kind === 'bug' || kind === 'task') {
-        node.vice = { ...(node.vice || {}), images: [rel] };
-        node.height = Math.max(node.height, 260);
-      } else {
-        // a note with a picture: the picture becomes its own card, linked below
-        const pos = place(store.nodes, { width: 360, height: 220, group });
-        ops.push({ op: 'addNode', node: { id: C.newId(), type: 'file', file: rel, x: pos.x, y: pos.y, width: 360, height: 220 } });
-      }
+    store.apply(ops, agentActor(meta), { label: added.length > 1 ? `Add ${added.length} cards` : `Add ${added[0].kind}` });
+    for (const a of added) noteAgentChange(ws, topic, meta, `Added ${a.kind}`, C.titleOf(a.node));
+    if (added.length === 1) {
+      const a = added[0];
+      return `Added ${a.kind} ${a.node.id} to ${ws.name}/${topic}${a.group ? ` in "${a.group.label}"` : ''}${created ? ' (new topic)' : ''}.`;
     }
-    const pos = place(store.nodes.concat(ops.map((o) => o.node)), { width: node.width, height: node.height, group });
-    node = { id: C.newId(), ...node, x: pos.x, y: pos.y };
-    ops.push({ op: 'addNode', node });
-    if (group && pos.groupHeight) ops.push({ op: 'updateNode', id: group.id, patch: { height: pos.groupHeight } });
-    store.apply(ops, agentActor(meta), { label: `Add ${kind}` });
-    noteAgentChange(ws, topic, meta, `Added ${kind}`, C.titleOf(node));
-    return `Added ${kind} ${node.id} to ${ws.name}/${topic}${group ? ` in "${group.label}"` : ''}${created ? ' (new topic)' : ''}.`;
+    return `Added ${added.length} cards to ${ws.name}/${topic}${created ? ' (new topic)' : ''}:\n` + added.map((a) => `- ${a.kind} ${a.node.id}: ${clip(C.titleOf(a.node), 80)}`).join('\n');
   },
 
   update(args = {}, meta = {}) {

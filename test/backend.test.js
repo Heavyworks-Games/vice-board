@@ -153,3 +153,57 @@ test('files on disk are valid JSON Canvas that other apps can read', async () =>
   for (const n of doc.nodes) assert.ok(['text', 'file', 'link', 'group'].includes(n.type) && n.id && Number.isInteger(n.x) && Number.isInteger(n.width));
   assert.equal(doc.nodes[0].type, 'group', 'groups come first');
 });
+
+test('agent: several cards in one call are one undo step, placed without overlapping', async () => {
+  const me = { agent: 'codex', sessionId: 'sess-3', callId: 'b' };
+  const r = await tool('add', {
+    topic: 'Food Cart/Bugs',
+    cards: [
+      { kind: 'task', text: 'Group A: physics', group: 'New' },
+      { kind: 'task', text: 'Group B: audio', group: 'New' },
+      { kind: 'note', text: 'Both groups came from the playtest' },
+    ],
+  }, me);
+  assert.match(r, /Added 3 cards to Food Cart\/Bugs:\n- task \w+: Group A: physics\n- task \w+: Group B: audio\n- note \w+/);
+  const t = await call('openTopic', wsId, 'Bugs');
+  const added = t.nodes.filter((n) => /Group A|Group B|Both groups/.test(n.text || ''));
+  assert.equal(added.length, 3);
+  for (const a of added) for (const b of added) if (a !== b) assert.ok(a.x >= b.x + b.width || b.x >= a.x + a.width || a.y >= b.y + b.height || b.y >= a.y + a.height, 'no overlap');
+  await assert.rejects(tool('add', { topic: 'Bugs', cards: Array.from({ length: 51 }, () => ({ kind: 'note', text: 'x' })) }), /At most 50/);
+  await assert.rejects(tool('add', { topic: 'Bugs', text: 'no kind' }), /kind is required/);
+  // "Undo AI changes" on the board header: every agent session, newest first
+  const before = (await call('openTopic', wsId, 'Bugs')).nodes.length;
+  const n = await call('undoAgents', wsId, 'Bugs');
+  assert.ok(n >= 2);
+  const after = await call('openTopic', wsId, 'Bugs');
+  assert.ok(after.nodes.length < before);
+  assert.ok(!after.nodes.some((x) => x.vice && x.vice.by && x.vice.by.kind === 'agent'), 'no agent cards left');
+});
+
+test('agent: read with images returns the screenshots inline', async () => {
+  await tool('add', { topic: 'Food Cart/Bugs', kind: 'bug', text: 'Camera clips into wall', image: shot });
+  const r = await tool('read', { topic: 'Bugs', kinds: ['bug'], images: true });
+  assert.equal(r.content[0].type, 'text');
+  assert.match(r.content[0].text, /Camera clips into wall/);
+  const img = r.content.find((c) => c.type === 'image');
+  assert.equal(img.mimeType, 'image/png');
+  assert.equal(Buffer.from(img.data, 'base64')[1], 0x50);
+});
+
+test('UI: paste cards from another workspace copies their images; markdown export', async () => {
+  const personal = 'personal';
+  await call('createTopic', personal, 'Scratch', 'blank');
+  const src = await call('openTopic', wsId, 'Bugs');
+  const bug = src.nodes.find((n) => /Camera clips/.test(n.text || ''));
+  const ids = await call('pasteCards', personal, 'Scratch', { workspaceId: wsId, nodes: [bug], edges: [] }, { x: 0, y: 0 });
+  const dst = await call('openTopic', personal, 'Scratch');
+  const copy = dst.nodes.find((n) => n.id === ids[0]);
+  assert.notEqual(copy.id, bug.id);
+  assert.equal(Math.round(copy.x + copy.width / 2), 0);
+  const img = copy.vice.images[0];
+  assert.ok(fs.existsSync(path.join(vice.dataDir, 'boards', img)), 'image copied into the Personal workspace');
+  const md = await call('markdown', wsId, 'Bugs');
+  assert.match(md, /^# Bugs\n/);
+  assert.match(md, /## New\n/);
+  assert.match(md, /- \[ \] \*\*Camera clips into wall\*\* _\(Bug, Open\)_\n  !\[screenshot\]\(file:\/\/\/.*\.png\)/);
+});

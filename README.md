@@ -9,7 +9,10 @@ agents (Claude Code, Codex, Antigravity) work on the same boards.
   press **N** / **B** / **T** for a new note / bug / task.
 - **Bugs and tasks** have a status (open / fixed / won't fix, to do / doing / done), severity,
   assignee and due date. The **List** view shows them as a table you can filter and edit.
-- **Templates:** Game Design Document, Bug bash, Sprint tasks.
+- **Templates:** Game Design Document, Bug bash, Playtest session, Sprint tasks.
+- **Find** on a board (**Ctrl+F**), **copy / paste** cards between boards with their images
+  (**Ctrl+C** / **Ctrl+V**, **Ctrl+D** duplicates), full-size image preview, and **Copy as Markdown**
+  to paste a board into Discord or a document.
 - **AI agents** read and edit boards through [Agent Tools](https://github.com/Heavyworks-Games/vice-agent-tools):
   every change they make shows on a card next to their terminal with **Undo AI changes**, and the
   cards they touched are marked until you look at them.
@@ -36,6 +39,10 @@ agents (Claude Code, Codex, Antigravity) work on the same boards.
 | Select several | Drag on empty canvas, or Shift / Ctrl + click |
 | Pan / zoom | Scroll / Ctrl + scroll, Space + drag, middle or right mouse drag |
 | Undo / redo | **Ctrl+Z** / **Ctrl+Y** |
+| Find | **Ctrl+F**, Enter / Shift+Enter for next / previous |
+| Copy, paste, duplicate, select all | **Ctrl+C**, **Ctrl+V**, **Ctrl+D**, **Ctrl+A** (a copied group brings its cards) |
+| See a screenshot full size | Double-click an image, or click a bug's thumbnail |
+| Copy as Markdown, undo all AI changes, open folder, trash | The **⋯** menu in the board header |
 | Move a group | Drag its empty area: the cards inside move with it |
 
 Deleting a board moves its file to `vice-board/.trash/`; nothing is deleted from disk.
@@ -47,9 +54,9 @@ With Agent Tools installed, agents get:
 | Tool | Does |
 | --- | --- |
 | `board_topics` | Workspaces and boards with card, open bug and open task counts |
-| `board_read` | A board as an outline: groups, cards (id, kind, status, text), links, and absolute image paths the agent can open to see screenshots |
+| `board_read` | A board as an outline: groups, cards (id, kind, status, text), links, and absolute image paths; `images: true` also returns up to 6 screenshots inline for agents that can't open files |
 | `board_search` | Text search across boards, optional kind / status filter |
-| `board_add` | Add a note, bug, task or link, optionally into a group, optionally with an image file |
+| `board_add` | Add a note, bug, task or link, optionally into a group, optionally with an image file; `cards: [...]` adds up to 50 in one call (one undo step) |
 | `board_update` | Change text (replace or append), status, severity, assignee, due date, or move into a group |
 | `board_link` | Arrow between two cards, with an optional label |
 

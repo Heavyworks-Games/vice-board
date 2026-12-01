@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { ReactFlowProvider } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import './styles.css';
-import { api, on, inVice, setToast } from './api.js';
+import { api, on, inVice, setToast, toast } from './api.js';
 import { Board } from './board.jsx';
 import { ListView } from './list.jsx';
 
@@ -119,6 +119,13 @@ function App() {
   const [toastMsg, setToastMsg] = useState(null);
   const [focusId, setFocusId] = useState(null);
   const [renaming, setRenaming] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  useEffect(() => {
+    if (!menuOpen) return;
+    const close = () => setMenuOpen(false);
+    window.addEventListener('mousedown', close);
+    return () => window.removeEventListener('mousedown', close);
+  }, [menuOpen]);
   const selRef = useRef(sel);
   selRef.current = sel;
 
@@ -392,21 +399,66 @@ function App() {
                 <button className="tool" disabled={!data.canRedo} onClick={() => api('redo', ws.id, sel.topic).catch(() => {})} title="Redo (Ctrl+Y)">
                   <Icon name="redo" />
                 </button>
-                <button
-                  className="tool"
-                  title="Move this board to the trash folder"
-                  onClick={async () => {
-                    const ok = await ask({ title: `Move "${sel.topic}" to the trash?`, value: '', placeholder: 'Type the board name to confirm', okLabel: 'Move to trash' });
-                    if (ok == null) return;
-                    if (ok.trim() !== sel.topic) return;
-                    await api('trashTopic', ws.id, sel.topic).catch(() => {});
-                    setSel(null);
-                    setData(null);
-                    refresh();
-                  }}
-                >
-                  <Icon name="trash" />
-                </button>
+                <div className="more-wrap" onMouseDown={(e) => e.stopPropagation()}>
+                  <button className={`tool ${menuOpen ? 'on' : ''}`} title="More" aria-haspopup="menu" aria-expanded={menuOpen} onClick={() => setMenuOpen((v) => !v)}>
+                    <Icon name="more" />
+                  </button>
+                  {menuOpen && (
+                    <div className="menu" role="menu">
+                      <button
+                        role="menuitem"
+                        onClick={async () => {
+                          setMenuOpen(false);
+                          const md = await api('markdown', ws.id, sel.topic).catch(() => null);
+                          if (md == null) return;
+                          try {
+                            await navigator.clipboard.writeText(md);
+                            toast('Board copied as Markdown.');
+                          } catch {
+                            toast('Could not write to the clipboard.', true);
+                          }
+                        }}
+                      >
+                        Copy as Markdown
+                      </button>
+                      <button
+                        role="menuitem"
+                        onClick={async () => {
+                          setMenuOpen(false);
+                          const n = await api('undoAgents', ws.id, sel.topic).catch(() => null);
+                          if (n != null) toast(n ? `Undid ${n} AI change${n === 1 ? '' : 's'}.` : 'No AI changes to undo.');
+                        }}
+                      >
+                        Undo all AI changes
+                      </button>
+                      <button
+                        role="menuitem"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          api('openFolder', ws.id).catch(() => {});
+                        }}
+                      >
+                        Open folder
+                      </button>
+                      <div className="menu-sep" />
+                      <button
+                        role="menuitem"
+                        className="danger"
+                        onClick={async () => {
+                          setMenuOpen(false);
+                          const ok = await ask({ title: `Move "${sel.topic}" to the trash?`, value: '', placeholder: 'Type the board name to confirm', okLabel: 'Move to trash' });
+                          if (ok == null || ok.trim() !== sel.topic) return;
+                          await api('trashTopic', ws.id, sel.topic).catch(() => {});
+                          setSel(null);
+                          setData(null);
+                          refresh();
+                        }}
+                      >
+                        Move board to trash…
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
             </header>
             {data.loadError && <div className="warn-bar">This file was changed outside Board and can't be read right now ({data.loadError}). Showing the last good version.</div>}

@@ -169,7 +169,7 @@ function Markdown({ id, text }) {
   );
 }
 
-function AssetImg({ rel, className, alt = '' }) {
+export function AssetImg({ rel, className, alt = '' }) {
   const ctx = useBoard();
   const [src, setSrc] = useState(null);
   useEffect(() => {
@@ -234,7 +234,7 @@ export function TextCard({ id, data, selected }) {
       {images.length > 0 && (
         <div className="thumbs">
           {images.map((rel) => (
-            <button key={rel} className="thumb nodrag" title="Show in folder" onClick={(e) => (e.stopPropagation(), ctx.showAsset(rel))}>
+            <button key={rel} className="thumb nodrag" title="Open" onClick={(e) => (e.stopPropagation(), ctx.openImage(rel))}>
               <AssetImg rel={rel} className="thumb-img" />
             </button>
           ))}
@@ -249,7 +249,11 @@ export function ImageCard({ id, data, selected }) {
   const n = data.node;
   const isImg = IMAGE_EXT.test(n.file || '');
   return (
-    <div className={`card k-image ${(n.vice || {}).seen === false ? 'ai' : ''}`} onDoubleClick={(e) => (e.stopPropagation(), ctx.showAsset(n.file))} title={n.file}>
+    <div
+      className={`card k-image ${(n.vice || {}).seen === false ? 'ai' : ''}`}
+      onDoubleClick={(e) => (e.stopPropagation(), isImg ? ctx.openImage(n.file) : ctx.showAsset(n.file))}
+      title={`${n.file} — double-click to open`}
+    >
       <Resizer id={id} selected={selected} min={[80, 60]} />
       <Toolbar id={id} node={n} />
       <Handles />

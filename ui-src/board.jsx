@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ReactFlow, Background, BackgroundVariant, Controls, MiniMap, ConnectionMode, MarkerType, SelectionMode, useReactFlow } from '@xyflow/react';
-import { BoardCtx, nodeTypes, kindOf, colorCss } from './nodes.jsx';
+import { BoardCtx, nodeTypes, kindOf, colorCss, AssetImg } from './nodes.jsx';
 import { api, readImage, toast } from './api.js';
+
+const CLIP_PREFIX = 'vice-board-cards:';
+let lastCopy = null; // cards copied in this tab (also put on the system clipboard as text)
 
 const rid = () => Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('');
 
@@ -63,6 +66,9 @@ export function Board({ ws, topic, data, ask, focusId, onFocused }) {
   const [nodes, setNodes] = useState(() => toRFNodes(data.nodes, new Set()));
   const [edges, setEdges] = useState(() => toRFEdges(data.edges, new Set(), data.nodes));
   const [editingId, setEditingId] = useState(null);
+  const [lightbox, setLightbox] = useState(null); // asset path
+  const [search, setSearch] = useState(null); // { q, i } while the find bar is open
+  const searchRef = useRef(null);
   const [colorMode, setColorMode] = useState(() => (document.documentElement.getAttribute('data-vice-theme') === 'light' ? 'light' : 'dark'));
   const nodesRef = useRef(nodes);
   nodesRef.current = nodes;
@@ -155,6 +161,7 @@ export function Board({ ws, topic, data, ask, focusId, onFocused }) {
       markSeen: (ids) => api('markSeen', ws.id, topic, ids).catch(() => {}),
       openUrl: (url) => api('openUrl', url).catch(() => {}),
       showAsset: (rel) => api('showAsset', ws.id, rel).catch(() => {}),
+      openImage: (rel) => setLightbox(rel),
     }),
     [ws.id, topic, editingId, send] // eslint-disable-line react-hooks/exhaustive-deps
   );
@@ -238,6 +245,55 @@ export function Board({ ws, topic, data, ask, focusId, onFocused }) {
     };
   }, [addCard, addImages]);
 
+  // ------------------------------------------------------------------ copy / paste / duplicate
+
+  const selectionPayload = () => {
+    const ids = new Set(nodesRef.current.filter((n) => n.selected).map((n) => n.id));
+    if (!ids.size) return null;
+    const all = dataRef.current.nodes;
+    // a selected group takes the cards inside it along
+    for (const g of all.filter((n) => ids.has(n.id) && n.type === 'group')) for (const k of childrenOf(all, g)) ids.add(k.id);
+    const nodes = all.filter((n) => ids.has(n.id));
+    const edges = dataRef.current.edges.filter((e) => ids.has(e.fromNode) && ids.has(e.toNode));
+    return { workspaceId: ws.id, nodes, edges };
+  };
+
+  const pasteCards = useCallback(
+    async (payload, at) => {
+      try {
+        const ids = await api('pasteCards', ws.id, topic, payload, at);
+        const sel = new Set(ids);
+        setTimeout(() => setNodes((nds) => nds.map((n) => ({ ...n, selected: sel.has(n.id) }))), 120);
+      } catch {
+        /* toast shown */
+      }
+    },
+    [ws.id, topic]
+  );
+
+  // ------------------------------------------------------------------ find (Ctrl+F)
+
+  const matches = useMemo(() => {
+    const q = search && search.q.trim().toLowerCase();
+    if (!q) return [];
+    return data.nodes
+      .filter((n) => `${n.text || ''} ${n.label || ''} ${n.url || ''} ${n.file || ''}`.toLowerCase().includes(q))
+      .sort((a, b) => a.y - b.y || a.x - b.x)
+      .map((n) => n.id);
+  }, [search, data.nodes]);
+  const current = search && matches.length ? matches[((search.i % matches.length) + matches.length) % matches.length] : null;
+  useEffect(() => {
+    if (!current) return;
+    const n = dataRef.current.nodes.find((x) => x.id === current);
+    if (n) rf.setCenter(n.x + n.width / 2, n.y + n.height / 2, { zoom: Math.max(rf.getZoom(), 0.8), duration: 250 });
+  }, [current]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const shownNodes = useMemo(() => {
+    if (!matches.length) return nodes;
+    const hit = new Set(matches);
+    return nodes.map((n) => (hit.has(n.id) ? { ...n, className: n.id === current ? 'match current' : 'match' } : n));
+  }, [nodes, matches, current]);
+
   // ------------------------------------------------------------------ keyboard, paste, drop
 
   useEffect(() => {
@@ -245,6 +301,32 @@ export function Board({ ws, topic, data, ask, focusId, onFocused }) {
     const onKey = (e) => {
       if (isField(e.target)) return;
       const mod = e.ctrlKey || e.metaKey;
+      const k = e.key.toLowerCase();
+      if (mod && k === 'f') {
+        e.preventDefault();
+        setSearch((s) => s || { q: '', i: 0 });
+        setTimeout(() => searchRef.current && searchRef.current.select(), 0);
+        return;
+      }
+      if (mod && k === 'a') {
+        e.preventDefault();
+        setNodes((nds) => nds.map((n) => ({ ...n, selected: true })));
+        return;
+      }
+      if (mod && (k === 'c' || k === 'd')) {
+        const payload = selectionPayload();
+        if (!payload) return;
+        e.preventDefault();
+        if (k === 'd') {
+          pasteCards(payload, null);
+          return;
+        }
+        lastCopy = payload;
+        const text = CLIP_PREFIX + JSON.stringify(payload);
+        if (navigator.clipboard) navigator.clipboard.writeText(text).catch(() => {});
+        toast(`Copied ${payload.nodes.length} card${payload.nodes.length === 1 ? '' : 's'}.`);
+        return;
+      }
       if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) {
         e.preventDefault();
         api('undo', ws.id, topic).catch(() => {});
@@ -265,6 +347,18 @@ export function Board({ ws, topic, data, ask, focusId, onFocused }) {
     };
     const onPaste = (e) => {
       if (isField(e.target)) return;
+      const clipText = (e.clipboardData && e.clipboardData.getData('text/plain')) || '';
+      if (clipText.startsWith(CLIP_PREFIX) || (lastCopy && !clipText && !(e.clipboardData && e.clipboardData.files.length))) {
+        e.preventDefault();
+        let payload = lastCopy;
+        try {
+          if (clipText.startsWith(CLIP_PREFIX)) payload = JSON.parse(clipText.slice(CLIP_PREFIX.length));
+        } catch {
+          /* fall back to the in-tab copy */
+        }
+        if (payload) pasteCards(payload, viewCenter());
+        return;
+      }
       const files = Array.from(e.clipboardData ? e.clipboardData.files : []);
       if (files.some((f) => f.type.startsWith('image/'))) {
         e.preventDefault();
@@ -285,7 +379,7 @@ export function Board({ ws, topic, data, ask, focusId, onFocused }) {
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('paste', onPaste);
     };
-  }, [ws.id, topic, addCard, addImages]);
+  }, [ws.id, topic, addCard, addImages, pasteCards]);
 
   // ------------------------------------------------------------------ React Flow handlers
 
@@ -420,8 +514,41 @@ export function Board({ ws, topic, data, ask, focusId, onFocused }) {
           addImages(files, rf.screenToFlowPosition({ x: e.clientX, y: e.clientY }));
         }}
       >
+        {search && (
+          <div className="find-bar nodrag" onKeyDown={(e) => e.stopPropagation()}>
+            <input
+              ref={searchRef}
+              autoFocus
+              value={search.q}
+              placeholder="Find on this board"
+              onChange={(e) => setSearch({ q: e.target.value, i: 0 })}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') setSearch((s) => ({ ...s, i: s.i + (e.shiftKey ? -1 : 1) }));
+                if (e.key === 'Escape') setSearch(null);
+              }}
+            />
+            <span className="find-count">{search.q.trim() ? (matches.length ? `${((search.i % matches.length) + matches.length) % matches.length + 1} / ${matches.length}` : 'No match') : ''}</span>
+            <button className="find-close" title="Close (Esc)" onClick={() => setSearch(null)}>
+              ×
+            </button>
+          </div>
+        )}
+        {lightbox && (
+          <div className="lightbox" onClick={() => setLightbox(null)} onKeyDown={(e) => e.key === 'Escape' && setLightbox(null)} tabIndex={-1} ref={(el) => el && el.focus()}>
+            <AssetImg rel={lightbox} className="lightbox-img" />
+            <div className="lightbox-bar" onClick={(e) => e.stopPropagation()}>
+              <span className="lightbox-name">{lightbox.split('/').pop()}</span>
+              <button className="btn" onClick={() => ctx.showAsset(lightbox)}>
+                Show in folder
+              </button>
+              <button className="btn" onClick={() => setLightbox(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+        )}
         <ReactFlow
-          nodes={nodes}
+          nodes={shownNodes}
           edges={edges}
           nodeTypes={nodeTypes}
           onNodesChange={onNodesChange}
