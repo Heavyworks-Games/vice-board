@@ -207,3 +207,17 @@ test('UI: paste cards from another workspace copies their images; markdown expor
   assert.match(md, /## New\n/);
   assert.match(md, /- \[ \] \*\*Camera clips into wall\*\* _\(Bug, Open\)_\n  !\[screenshot\]\(file:\/\/\/.*\.png\)/);
 });
+
+test('projects that live in Vice; rename a project; duplicate a page', async () => {
+  const { workspace } = await call('createProject', 'Trailer ideas');
+  assert.equal(workspace.name, 'Trailer ideas');
+  assert.ok(workspace.dir.startsWith(path.join(vice.dataDir, 'projects')));
+  await call('createTopic', workspace.id, 'Shots', 'blank');
+  await call('apply', workspace.id, 'Shots', [{ op: 'addNode', node: { id: 's1', type: 'text', text: 'Sunset drive' } }]);
+  assert.equal(await call('duplicateTopic', workspace.id, 'Shots'), 'Shots copy');
+  assert.equal(await call('duplicateTopic', workspace.id, 'Shots'), 'Shots copy 2');
+  assert.equal((await call('openTopic', workspace.id, 'Shots copy')).nodes[0].text, 'Sunset drive');
+  assert.equal(await call('renameProject', workspace.id, 'Trailer'), 'Trailer');
+  assert.ok((await call('state')).workspaces.some((w) => w.id === workspace.id && w.name === 'Trailer'));
+  assert.equal(storage.settings.workspaces.find((w) => w.id === workspace.id).name, 'Trailer', 'persisted');
+});

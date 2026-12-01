@@ -59,7 +59,7 @@ function wsHooks() {
 }
 
 function personalDef() {
-  return { id: PERSONAL_ID, name: 'Personal', dir: path.join(vice.dataDir, 'boards') };
+  return { id: PERSONAL_ID, name: getSettings().personalName || 'Personal', dir: path.join(vice.dataDir, 'boards') };
 }
 
 function loadWorkspaces() {
@@ -400,6 +400,35 @@ const api = {
     const r = await dialog.showOpenDialog({ title: 'Pick a game project (boards go to its vice-board folder) or a folder with .canvas files', properties: ['openDirectory'] });
     if (!r || r.canceled || !r.filePaths || !r.filePaths[0]) return { canceled: true };
     return { workspace: workspaceView(addWorkspaceFolder(r.filePaths[0])) };
+  },
+  /** A project that lives in Vice (no game folder): <module data>/projects/<name>. */
+  createProject(name) {
+    const clean = String(name || '').trim().slice(0, 80);
+    if (!clean) throw new Error('A project needs a name');
+    const slug = clean.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'project';
+    const id = `p-${slug}-${crypto.randomBytes(3).toString('hex')}`;
+    const dir = path.join(vice.dataDir, 'projects', id);
+    fs.mkdirSync(dir, { recursive: true });
+    const ws = new Workspace({ id, name: clean, dir }, wsHooks());
+    workspaces.set(id, ws);
+    persistWorkspaces();
+    safeSend('topics', { workspaceId: id });
+    return { workspace: workspaceView(ws) };
+  },
+  renameProject(workspaceId, name) {
+    const ws = getWs(workspaceId);
+    const clean = String(name || '').trim().slice(0, 80);
+    if (!clean) throw new Error('A project needs a name');
+    ws.name = clean;
+    if (ws.id === PERSONAL_ID) saveSettings({ personalName: clean });
+    persistWorkspaces();
+    safeSend('topics', { workspaceId });
+    return clean;
+  },
+  duplicateTopic(workspaceId, topic) {
+    const ws = getWs(workspaceId);
+    assertWritable(ws);
+    return ws.duplicateTopic(topic);
   },
   addWorkspacePath(folder) {
     return { workspace: workspaceView(addWorkspaceFolder(folder)) };

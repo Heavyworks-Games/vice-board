@@ -7,6 +7,24 @@ import { api, on, inVice, setToast, toast } from './api.js';
 import { Board } from './board.jsx';
 import { ListView } from './list.jsx';
 import { ShareModal, SharingModal, JoinModal, People, statusLabel } from './share.jsx';
+import { Hub } from './hub.jsx';
+
+// Last page opened per project (per viewer convenience; never required)
+const LAST_PAGES_KEY = 'vice-board:last-pages';
+function readLastPages() {
+  try {
+    return JSON.parse(localStorage.getItem(LAST_PAGES_KEY) || '{}') || {};
+  } catch {
+    return {};
+  }
+}
+function writeLastPage(wsId, topic) {
+  try {
+    localStorage.setItem(LAST_PAGES_KEY, JSON.stringify({ ...readLastPages(), [wsId]: topic }));
+  } catch {
+    /* storage unavailable */
+  }
+}
 
 const ICON = {
   note: 'M5 3h10l4 4v14H5z M15 3v4h4',
@@ -122,12 +140,25 @@ function App() {
   const [focusId, setFocusId] = useState(null);
   const [renaming, setRenaming] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [projectId, setProjectId] = useState(null); // null = Hub
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [pageMenu, setPageMenu] = useState(null); // { name, x, y }
+  const [renamingPage, setRenamingPage] = useState(null);
   useEffect(() => {
-    if (!menuOpen) return;
-    const close = () => setMenuOpen(false);
+    if (!menuOpen && !switcherOpen && !pageMenu) return;
+    const close = () => {
+      setMenuOpen(false);
+      setSwitcherOpen(false);
+      setPageMenu(null);
+    };
+    const esc = (e) => e.key === 'Escape' && close();
     window.addEventListener('mousedown', close);
-    return () => window.removeEventListener('mousedown', close);
-  }, [menuOpen]);
+    window.addEventListener('keydown', esc);
+    return () => {
+      window.removeEventListener('mousedown', close);
+      window.removeEventListener('keydown', esc);
+    };
+  }, [menuOpen, switcherOpen, pageMenu]);
   const selRef = useRef(sel);
   selRef.current = sel;
 
@@ -145,12 +176,36 @@ function App() {
   const openTopic = useCallback(async (workspaceId, topic) => {
     try {
       const d = await api('openTopic', workspaceId, topic);
+      setProjectId(workspaceId);
       setSel({ workspaceId, topic: d.topic });
       setData(d);
       setRenaming(false);
+      writeLastPage(workspaceId, d.topic);
     } catch {
       /* toast */
     }
+  }, []);
+
+  /** Open a project at the page last used there (or its first page). */
+  const openProject = useCallback(
+    (w) => {
+      const last = readLastPages()[w.id];
+      const page = (last && w.topics.find((t) => t.name === last)) || w.topics[0];
+      if (page) openTopic(w.id, page.name);
+      else {
+        setProjectId(w.id);
+        setSel(null);
+        setData(null);
+      }
+    },
+    [openTopic]
+  );
+
+  const goHub = useCallback(() => {
+    setProjectId(null);
+    setSel(null);
+    setData(null);
+    api('state').then(setSt).catch(() => {});
   }, []);
 
   // boot: state, then the last topic (or the first one)
@@ -160,10 +215,6 @@ function App() {
       setSt(s);
       const last = s.last && s.workspaces.find((w) => w.id === s.last.workspaceId && w.topics.some((t) => t.name === s.last.topic));
       if (last) openTopic(s.last.workspaceId, s.last.topic);
-      else {
-        const w = s.workspaces.find((x) => x.topics.length);
-        if (w) openTopic(w.id, w.topics[0].name);
-      }
     });
   }, [openTopic]);
 
@@ -228,108 +279,360 @@ function App() {
     setTimeout(() => window.__board && window.__board.addCard(kind, null, extra), view !== 'canvas' ? 60 : 0);
   };
 
+  const project = projectId ? st.workspaces.find((w) => w.id === projectId) || null : null;
+
+  const newProject = async () => {
+    const name = await ask({ title: 'New project', placeholder: 'Name, e.g. Food Cart Simulator', okLabel: 'Create' });
+    if (!name || !name.trim()) return;
+    const r = await api('createProject', name.trim()).catch(() => null);
+    if (!r) return;
+    await refresh();
+    setProjectId(r.workspace.id);
+    setSel(null);
+    setData(null);
+    setModal({ kind: 'new', workspace: r.workspace });
+  };
+
+  const renamePage = async (from, to) => {
+    setRenamingPage(null);
+    const v = String(to || '').trim();
+    if (!v || v === from) return;
+    const n = await api('renameTopic', project.id, from, v).catch(() => null);
+    if (!n) return;
+    await refresh();
+    if (sel && sel.workspaceId === project.id && sel.topic === from) openTopic(project.id, n);
+  };
+
+  const trashPage = async (name) => {
+    const ok = await ask({ title: `Move "${name}" to the trash?`, value: '', placeholder: 'Type the page name to confirm', okLabel: 'Move to trash' });
+    if (ok == null || ok.trim() !== name) return;
+    await api('trashTopic', project.id, name).catch(() => {});
+    const s2 = await api('state').catch(() => null);
+    if (s2) setSt(s2);
+    if (sel && sel.workspaceId === project.id && sel.topic === name) {
+      const w2 = s2 && s2.workspaces.find((w) => w.id === project.id);
+      if (w2 && w2.topics.length) openTopic(project.id, w2.topics[0].name);
+      else {
+        setSel(null);
+        setData(null);
+      }
+    }
+  };
+
+  if (!project) {
+    return (
+      <div className="app hub-app">
+        <Hub
+          st={st}
+          onOpen={openProject}
+          onNewProject={newProject}
+          onAddFolder={async () => {
+            const r = await api('addWorkspace').catch(() => null);
+            if (r && r.workspace) {
+              await refresh();
+              openProject(r.workspace);
+              if (!r.workspace.topics.length) setModal({ kind: 'new', workspace: r.workspace });
+            }
+          }}
+          onJoin={() => setModal({ kind: 'join' })}
+          onShare={(w) => setModal({ kind: 'share', workspace: w })}
+        />
+        {renderModals()}
+        {toastMsg && <div className={`toast ${toastMsg.bad ? 'bad' : ''}`}>{toastMsg.text}</div>}
+      </div>
+    );
+  }
+
+  function renderModals() {
+    return (
+      <>
+        {modal && modal.kind === 'new' && (
+          <NewTopicModal
+            workspace={modal.workspace}
+            templates={st.templates}
+            onDone={async (name) => {
+              const w = modal.workspace;
+              setModal(null);
+              if (name) {
+                await refresh();
+                openTopic(w.id, name);
+              }
+            }}
+          />
+        )}
+        {modal && modal.kind === 'share' && modal.workspace && (
+          <ShareModal
+            ws={modal.workspace}
+            onClose={() => setModal(null)}
+            onShared={async () => {
+              await refresh();
+              if (sel && sel.workspaceId === modal.workspace.id) openTopic(sel.workspaceId, sel.topic);
+            }}
+          />
+        )}
+        {modal && modal.kind === 'sharing' && modal.workspace && (
+          <SharingModal
+            ws={modal.workspace}
+            onClose={() => setModal(null)}
+            onLeft={async () => {
+              await refresh();
+              if (sel && sel.workspaceId === modal.workspace.id) openTopic(sel.workspaceId, sel.topic);
+            }}
+          />
+        )}
+        {modal && modal.kind === 'join' && (
+          <JoinModal
+            onClose={() => setModal(null)}
+            onJoined={async (r) => {
+              // the pages arrive a moment after joining; open the project when they are there
+              for (let i = 0; i < 40; i++) {
+                const s2 = await api('state').catch(() => null);
+                if (s2) setSt(s2);
+                const w = s2 && s2.workspaces.find((x) => x.id === r.workspaceId);
+                if (w && (w.topics.length || i === 39)) {
+                  openProject(w);
+                  return;
+                }
+                await new Promise((res) => setTimeout(res, 250));
+              }
+            }}
+          />
+        )}
+        {modal && modal.kind === 'ask' && (
+          <AskModal
+            title={modal.title}
+            value={modal.value}
+            placeholder={modal.placeholder}
+            okLabel={modal.okLabel}
+            onDone={(v) => {
+              const r = modal.resolve;
+              setModal(null);
+              r(v);
+            }}
+          />
+        )}
+      </>
+    );
+  }
+
   return (
     <div className="app">
       <aside className="side">
-        <div className="side-head">
-          <span className="brand">
-            <span className="brand-mark" />
-            Board
-          </span>
-          <span className="side-head-actions">
-            <button className="join-btn" title="Join a project with an invite code" onClick={() => setModal({ kind: 'join' })}>
-              Join
+        <div className="proj-head">
+          <button className="hub-back" onClick={goHub} title="All projects">
+            ← Hub
+          </button>
+          <div className="proj-switch-wrap" onMouseDown={(e) => e.stopPropagation()}>
+            <button className={`proj-switch ${switcherOpen ? 'on' : ''}`} onClick={() => setSwitcherOpen((v) => !v)} title="Switch project">
+              <span className="proj-name">{project.name}</span>
+              <span className="chev">▾</span>
             </button>
-            <button className="icon-btn" title="Add a project or a folder with .canvas files" onClick={addWorkspace}>
-              <Icon name="plus" />
+            {switcherOpen && (
+              <div className="menu proj-menu" role="menu">
+                {st.workspaces.map((w) => (
+                  <button
+                    key={w.id}
+                    role="menuitem"
+                    className={w.id === project.id ? 'on' : ''}
+                    onClick={() => {
+                      setSwitcherOpen(false);
+                      openProject(w);
+                    }}
+                  >
+                    <span className="pm-name">{w.name}</span>
+                    {w.shared && <span className={`pm-dot s-${w.shared.status}`} />}
+                    <span className="hint">{w.topics.length}</span>
+                  </button>
+                ))}
+                <div className="menu-sep" />
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    setSwitcherOpen(false);
+                    goHub();
+                  }}
+                >
+                  All projects…
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+        <div className="proj-share">
+          {project.shared ? (
+            <button className={`share-chip s-${project.shared.status}`} title="Project sharing: people, invites, roles" onClick={() => setModal({ kind: 'sharing', workspace: project })}>
+              <span className="dot" />
+              {project.shared.status === 'online' ? 'Live' : statusLabel(project.shared.status).split(' — ')[0]}
+              <People people={project.shared.people} />
             </button>
-          </span>
+          ) : (
+            !project.joined && (
+              <button className="share-btn" onClick={() => setModal({ kind: 'share', workspace: project })}>
+                <Icon name="share" size={13} /> Share project
+              </button>
+            )
+          )}
+        </div>
+        <div className="pages-head">
+          <span>Pages</span>
+          <button className="icon-btn sm" title="New page" onClick={() => setModal({ kind: 'new', workspace: project })}>
+            <Icon name="plus" size={13} />
+          </button>
         </div>
         <div className="side-scroll">
-          {st.workspaces.map((w) => (
-            <section key={w.id} className="ws">
-              <div className="ws-head" title={w.dir}>
-                <span className="ws-name">{w.name}</span>
-                {w.shared && (
-                  <button className={`ws-live s-${w.shared.status}`} title={`Shared · ${statusLabel(w.shared.status)} — people, invites, roles`} onClick={() => setModal({ kind: 'sharing', workspace: w })}>
-                    <span className="dot" />
-                    {w.shared.people && w.shared.people.length ? w.shared.people.length + 1 : ''}
-                  </button>
-                )}
-                <span className="ws-actions">
-                  <button className="icon-btn sm" title="New board" onClick={() => setModal({ kind: 'new', workspace: w })}>
-                    <Icon name="plus" size={13} />
-                  </button>
-                  {!w.shared && (
-                    <button className="icon-btn sm" title="Share this project with your team" onClick={() => setModal({ kind: 'share', workspace: w })}>
-                      <Icon name="share" size={13} />
-                    </button>
-                  )}
-                  <button className="icon-btn sm" title="Open folder" onClick={() => api('openFolder', w.id).catch(() => {})}>
-                    <Icon name="folder" size={13} />
-                  </button>
-                  {!w.personal && (
-                    <button
-                      className="icon-btn sm"
-                      title="Remove from the list (files stay on disk)"
-                      onClick={async () => {
-                        await api('removeWorkspace', w.id).catch(() => {});
-                        if (sel && sel.workspaceId === w.id) {
-                          setSel(null);
-                          setData(null);
-                        }
-                        refresh();
-                      }}
-                    >
-                      <Icon name="x" size={13} />
-                    </button>
-                  )}
-                </span>
-              </div>
-              {w.topics.length === 0 && (
-                <button className="topic ghost" onClick={() => setModal({ kind: 'new', workspace: w })}>
-                  + New board
-                </button>
-              )}
-              {w.topics.map((t) => {
-                const active = sel && sel.workspaceId === w.id && sel.topic === t.name;
-                return (
-                  <button key={t.name} className={`topic ${active ? 'active' : ''}`} onClick={() => openTopic(w.id, t.name)} title={t.error ? `Unreadable: ${t.error}` : t.file}>
-                    <span className="topic-name">{t.name}</span>
-                    <span className="topic-badges">
-                      {t.unseen > 0 && <span className="b-ai" title={`${t.unseen} AI edit(s) you haven't looked at`} />}
-                      {t.openBugs > 0 && (
-                        <span className="b-bug" title="Open bugs">
-                          {t.openBugs}
-                        </span>
-                      )}
-                      {t.openTasks > 0 && (
-                        <span className="b-task" title="Open tasks">
-                          {t.openTasks}
-                        </span>
-                      )}
-                      {t.error && <span className="b-err">!</span>}
+          {project.topics.length === 0 && (
+            <button className="topic ghost" onClick={() => setModal({ kind: 'new', workspace: project })}>
+              + New page
+            </button>
+          )}
+          {project.topics.map((t) => {
+            const active = sel && sel.workspaceId === project.id && sel.topic === t.name;
+            if (renamingPage === t.name) {
+              return (
+                <input
+                  key={t.name}
+                  className="page-rename"
+                  autoFocus
+                  defaultValue={t.name}
+                  onFocus={(e) => e.target.select()}
+                  onBlur={(e) => e.target.dataset.done !== '1' && renamePage(t.name, e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.currentTarget.dataset.done = '1';
+                      renamePage(t.name, e.currentTarget.value);
+                    }
+                    if (e.key === 'Escape') {
+                      e.currentTarget.dataset.done = '1';
+                      setRenamingPage(null);
+                    }
+                  }}
+                />
+              );
+            }
+            return (
+              <div
+                key={t.name}
+                className={`topic page ${active ? 'active' : ''}`}
+                role="button"
+                tabIndex={0}
+                onClick={() => openTopic(project.id, t.name)}
+                onDoubleClick={() => setRenamingPage(t.name)}
+                onKeyDown={(e) => e.key === 'Enter' && openTopic(project.id, t.name)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setPageMenu({ name: t.name, x: e.clientX, y: e.clientY });
+                }}
+                title={t.error ? `Unreadable: ${t.error}` : 'Double-click to rename · right-click for more'}
+              >
+                <span className="topic-name">{t.name}</span>
+                <span className="topic-badges">
+                  {t.unseen > 0 && <span className="b-ai" title={`${t.unseen} AI edit(s) you haven't looked at`} />}
+                  {t.openBugs > 0 && (
+                    <span className="b-bug" title="Open bugs">
+                      {t.openBugs}
                     </span>
-                  </button>
-                );
-              })}
-            </section>
-          ))}
+                  )}
+                  {t.openTasks > 0 && (
+                    <span className="b-task" title="Open tasks">
+                      {t.openTasks}
+                    </span>
+                  )}
+                  {t.error && <span className="b-err">!</span>}
+                </span>
+                <button
+                  className="page-more"
+                  title="Rename, duplicate, trash"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const r = e.currentTarget.getBoundingClientRect();
+                    setPageMenu({ name: t.name, x: r.left, y: r.bottom + 4 });
+                  }}
+                >
+                  ⋯
+                </button>
+              </div>
+            );
+          })}
         </div>
-        {!st.features.agentTools && <div className="side-foot">Install Agent Tools to let your AI agents read and edit boards.</div>}
+        <div className="side-foot proj-foot">
+          <button className="foot-link" onClick={() => api('openFolder', project.id).catch(() => {})}>
+            Open folder
+          </button>
+          <button
+            className="foot-link"
+            onClick={async () => {
+              const name = await ask({ title: 'Rename project', value: project.name, okLabel: 'Rename' });
+              if (name && name.trim() && name.trim() !== project.name) {
+                await api('renameProject', project.id, name.trim()).catch(() => {});
+                refresh();
+              }
+            }}
+          >
+            Rename
+          </button>
+          {!project.personal && (
+            <button
+              className="foot-link"
+              title="Remove from the list (files stay on disk)"
+              onClick={async () => {
+                await api('removeWorkspace', project.id).catch(() => {});
+                goHub();
+              }}
+            >
+              Remove
+            </button>
+          )}
+        </div>
+        {pageMenu && (
+          <div className="menu page-menu" role="menu" style={{ left: pageMenu.x, top: pageMenu.y }} onMouseDown={(e) => e.stopPropagation()}>
+            <button
+              role="menuitem"
+              onClick={() => {
+                setRenamingPage(pageMenu.name);
+                setPageMenu(null);
+              }}
+            >
+              Rename
+            </button>
+            <button
+              role="menuitem"
+              onClick={async () => {
+                const name = pageMenu.name;
+                setPageMenu(null);
+                const copy = await api('duplicateTopic', project.id, name).catch(() => null);
+                if (copy) {
+                  await refresh();
+                  openTopic(project.id, copy);
+                }
+              }}
+            >
+              Duplicate
+            </button>
+            <div className="menu-sep" />
+            <button
+              role="menuitem"
+              className="danger"
+              onClick={() => {
+                const name = pageMenu.name;
+                setPageMenu(null);
+                trashPage(name);
+              }}
+            >
+              Move to trash…
+            </button>
+          </div>
+        )}
       </aside>
 
       <main className="main">
-        {!sel || !data || !ws ? (
+        {!sel || !data || !ws || sel.workspaceId !== project.id ? (
           <div className="welcome">
-            <h1>Boards for your game</h1>
-            <p>Design documents, bug lists and tasks as cards on a canvas. Paste screenshots while you play-test; your AI agents can read and update the same boards.</p>
+            <h1>{project.name}</h1>
+            <p>{project.topics.length ? 'Pick a page on the left.' : 'This project has no pages yet. Start with a template: a Game Design Document, a bug bash, a playtest or sprint tasks.'}</p>
             <div className="welcome-actions">
-              <button className="btn primary" onClick={addWorkspace}>
-                Add a game project
-              </button>
-              <button className="btn" onClick={() => setModal({ kind: 'new', workspace: st.workspaces[0] })}>
-                New personal board
+              <button className="btn primary" onClick={() => setModal({ kind: 'new', workspace: project })}>
+                New page
               </button>
             </div>
           </div>
@@ -337,6 +640,10 @@ function App() {
           <>
             <header className="bar">
               <div className="bar-title">
+                <button className="crumb" onClick={goHub} title="Back to all projects">
+                  Hub
+                </button>
+                <span className="crumb-sep">/</span>
                 <span className="crumb">{ws.name}</span>
                 <span className="crumb-sep">/</span>
                 {renaming ? (
@@ -492,15 +799,10 @@ function App() {
                         className="danger"
                         onClick={async () => {
                           setMenuOpen(false);
-                          const ok = await ask({ title: `Move "${sel.topic}" to the trash?`, value: '', placeholder: 'Type the board name to confirm', okLabel: 'Move to trash' });
-                          if (ok == null || ok.trim() !== sel.topic) return;
-                          await api('trashTopic', ws.id, sel.topic).catch(() => {});
-                          setSel(null);
-                          setData(null);
-                          refresh();
+                          trashPage(sel.topic);
                         }}
                       >
-                        Move board to trash…
+                        Move page to trash…
                       </button>
                     </div>
                   )}
@@ -526,72 +828,7 @@ function App() {
           </>
         )}
       </main>
-
-      {modal && modal.kind === 'new' && (
-        <NewTopicModal
-          workspace={modal.workspace}
-          templates={st.templates}
-          onDone={async (name) => {
-            const w = modal.workspace;
-            setModal(null);
-            if (name) {
-              await refresh();
-              openTopic(w.id, name);
-            }
-          }}
-        />
-      )}
-      {modal && modal.kind === 'share' && modal.workspace && (
-        <ShareModal
-          ws={modal.workspace}
-          onClose={() => setModal(null)}
-          onShared={async () => {
-            await refresh();
-            if (sel && sel.workspaceId === modal.workspace.id) openTopic(sel.workspaceId, sel.topic);
-          }}
-        />
-      )}
-      {modal && modal.kind === 'sharing' && modal.workspace && (
-        <SharingModal
-          ws={modal.workspace}
-          onClose={() => setModal(null)}
-          onLeft={async () => {
-            await refresh();
-            if (sel && sel.workspaceId === modal.workspace.id) openTopic(sel.workspaceId, sel.topic);
-          }}
-        />
-      )}
-      {modal && modal.kind === 'join' && (
-        <JoinModal
-          onClose={() => setModal(null)}
-          onJoined={async (r) => {
-            // the boards arrive a moment after joining; open the first one when it is there
-            for (let i = 0; i < 40; i++) {
-              const s = await api('state').catch(() => null);
-              if (s) setSt(s);
-              const w = s && s.workspaces.find((x) => x.id === r.workspaceId);
-              if (w && w.topics.length) {
-                openTopic(w.id, w.topics[0].name);
-                return;
-              }
-              await new Promise((res) => setTimeout(res, 250));
-            }
-          }}
-        />
-      )}
-      {modal && modal.kind === 'ask' && (
-        <AskModal
-          title={modal.title}
-          value={modal.value}
-          placeholder={modal.placeholder}
-          okLabel={modal.okLabel}
-          onDone={(v) => {
-            const r = modal.resolve;
-            setModal(null);
-            r(v);
-          }}
-        />
-      )}
+      {renderModals()}
       {toastMsg && <div className={`toast ${toastMsg.bad ? 'bad' : ''}`}>{toastMsg.text}</div>}
     </div>
   );

@@ -1,7 +1,7 @@
 {
   "id": "board",
   "name": "Board",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Design boards, bug lists and task lists for your game — Milanote-style cards that you and your AI agents work on together. Plain JSON Canvas files in your project.",
   "author": "HeavyWorks Games",
   "icon": "icon.svg",

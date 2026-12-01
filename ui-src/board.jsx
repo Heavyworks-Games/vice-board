@@ -68,6 +68,9 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
   const [editingId, setEditingId] = useState(null);
   const [lightbox, setLightbox] = useState(null); // asset path
   const [search, setSearch] = useState(null); // { q, i } while the find bar is open
+  const [ctxMenu, setCtxMenu] = useState(null); // { x, y, at: flow position, kind: 'pane'|'node'|'selection', ids }
+  const fileInput = useRef(null);
+  const fileAt = useRef(null);
   const searchRef = useRef(null);
   const [colorMode, setColorMode] = useState(() => (document.documentElement.getAttribute('data-vice-theme') === 'light' ? 'light' : 'dark'));
   const nodesRef = useRef(nodes);
@@ -99,6 +102,20 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
     if (dragRef.current) pending.current = data;
     else applySnapshot(data);
   }, [data, applySnapshot]);
+
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    const esc = (e) => e.key === 'Escape' && close();
+    window.addEventListener('mousedown', close);
+    window.addEventListener('keydown', esc);
+    window.addEventListener('wheel', close, { passive: true });
+    return () => {
+      window.removeEventListener('mousedown', close);
+      window.removeEventListener('keydown', esc);
+      window.removeEventListener('wheel', close);
+    };
+  }, [ctxMenu]);
 
   // reveal a card (from the list view or "show on board")
   useEffect(() => {
@@ -180,7 +197,7 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
   );
 
   const selectedNodes = nodes.filter((n) => n.selected);
-  const toolbarFor = !readOnly && !editingId && !dragRef.current && selectedNodes.length === 1 ? selectedNodes[0].id : null;
+  const toolbarFor = !readOnly && !ctxMenu && !editingId && !dragRef.current && selectedNodes.length === 1 ? selectedNodes[0].id : null;
   const ctxValue = useMemo(() => ({ ...ctx, toolbarFor }), [ctx, toolbarFor]);
 
   // ------------------------------------------------------------------ creation helpers
@@ -206,16 +223,19 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
     (kind, at, extra = {}) => {
       const id = rid();
       const c = at || viewCenter();
+      // placed by the user (right-click, double-click): exactly where they pointed; from the
+      // toolbar: a free spot near the middle of the view
+      const spot = (w, h) => (at ? { x: Math.round(c.x - w / 2), y: Math.round(c.y - h / 2) } : freeSpot(c.x, c.y, w, h));
       let node;
       if (kind === 'group') {
-        const p = freeSpot(c.x, c.y, 420, 320);
+        const p = spot(420, 320);
         node = { id, type: 'group', label: 'New group', ...p, width: 420, height: 320 };
       } else if (kind === 'link') {
-        const p = freeSpot(c.x, c.y, 300, 150);
+        const p = spot(300, 150);
         node = { id, type: 'link', url: extra.url, ...p, width: 300, height: 150 };
       } else {
         const h = kind === 'note' ? 110 : 140;
-        const p = freeSpot(c.x, c.y, 260, h);
+        const p = spot(260, h);
         node = { id, type: 'text', text: extra.text || '', ...p, width: 260, height: h };
         if (kind === 'bug') node.vice = { kind: 'bug', status: 'open' };
         if (kind === 'task') node.vice = { kind: 'task', status: 'todo' };
@@ -504,6 +524,127 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
     [ask, send]
   );
 
+  const openMenu = (e, kind, ids = []) => {
+    e.preventDefault();
+    const r = wrap.current.getBoundingClientRect();
+    setCtxMenu({ x: e.clientX - r.left, y: e.clientY - r.top, at: rf.screenToFlowPosition({ x: e.clientX, y: e.clientY }), kind, ids });
+  };
+  const onPaneContextMenu = (e) => {
+    if (readOnly) return e.preventDefault();
+    openMenu(e, 'pane');
+  };
+  const onNodeContextMenu = (e, node) => {
+    const selected = nodesRef.current.filter((n) => n.selected).map((n) => n.id);
+    if (selected.length > 1 && selected.includes(node.id)) return openMenu(e, 'selection', selected);
+    setNodes((nds) => nds.map((n) => ({ ...n, selected: n.id === node.id })));
+    openMenu(e, 'node', [node.id]);
+  };
+  const onSelectionContextMenu = (e, nodes) => openMenu(e, 'selection', nodes.map((n) => n.id));
+
+  const menuAction = async (fn) => {
+    const m = ctxMenu;
+    setCtxMenu(null);
+    await fn(m);
+  };
+
+  const duplicate = (ids) => {
+    const all = dataRef.current.nodes;
+    const set = new Set(ids);
+    for (const g of all.filter((n) => set.has(n.id) && n.type === 'group')) for (const k of childrenOf(all, g)) set.add(k.id);
+    pasteCards({ workspaceId: ws.id, nodes: all.filter((n) => set.has(n.id)), edges: dataRef.current.edges.filter((ed) => set.has(ed.fromNode) && set.has(ed.toNode)) }, null);
+  };
+
+  const renderMenu = () => {
+    if (!ctxMenu) return null;
+    const m = ctxMenu;
+    const node = m.ids.length === 1 ? dataRef.current.nodes.find((n) => n.id === m.ids[0]) : null;
+    const k = node ? kindOf(node) : null;
+    const item = (label, fn, cls = '') => (
+      <button key={label} className={cls} role="menuitem" onClick={() => menuAction(fn)}>
+        {label}
+      </button>
+    );
+    const items = [];
+    const addHere = () => [
+      <div key="h" className="menu-title">
+        Add here
+      </div>,
+      item('Note', () => addCard('note', m.at)),
+      item('Bug', () => addCard('bug', m.at)),
+      item('Task', () => addCard('task', m.at)),
+      item('Image…', () => {
+        fileAt.current = m.at;
+        fileInput.current && fileInput.current.click();
+      }),
+      item('Link…', async () => {
+        const url = await ask({ title: 'Add a link', placeholder: 'https://…', okLabel: 'Add' });
+        if (url && /^https?:\/\//i.test(url.trim())) addCard('link', m.at, { url: url.trim() });
+      }),
+    ];
+    if (m.kind === 'node' && node && node.type === 'group' && !readOnly) {
+      // inside a column: add cards there, then the group's own actions
+      items.push(...addHere(), <div key="sg" className="menu-sep" />, <div key="hg" className="menu-title">{node.label || 'Group'}</div>);
+    }
+    if (m.kind === 'pane') {
+      items.push(
+        <div key="h" className="menu-title">
+          Add here
+        </div>,
+        item('Note', () => addCard('note', m.at)),
+        item('Bug', () => addCard('bug', m.at)),
+        item('Task', () => addCard('task', m.at)),
+        item('Group', () => addCard('group', m.at)),
+        item('Image…', () => {
+          fileAt.current = m.at;
+          fileInput.current && fileInput.current.click();
+        }),
+        item('Link…', async () => {
+          const url = await ask({ title: 'Add a link', placeholder: 'https://…', okLabel: 'Add' });
+          if (url && /^https?:\/\//i.test(url.trim())) addCard('link', m.at, { url: url.trim() });
+        })
+      );
+      if (lastCopy) items.push(<div key="s" className="menu-sep" />, item(`Paste ${lastCopy.nodes.length} card${lastCopy.nodes.length === 1 ? '' : 's'}`, () => pasteCards(lastCopy, m.at)));
+    } else if (m.kind === 'node' && node) {
+      if (node.type === 'text' && !readOnly) items.push(item('Edit text', () => setEditingId(node.id)));
+      if (k === 'image') items.push(item('Open image', () => setLightbox(node.file)), item('Show in folder', () => ctx.showAsset(node.file)));
+      if (k === 'link') items.push(item('Open link', () => ctx.openUrl(node.url)));
+      if (node.type === 'text' && !readOnly) {
+        items.push(<div key="s1" className="menu-sep" />);
+        for (const [kk, label] of [
+          ['note', 'Turn into note'],
+          ['bug', 'Turn into bug'],
+          ['task', 'Turn into task'],
+        ])
+          if (kk !== k) items.push(item(label, () => ctx.setKind(node.id, kk)));
+      }
+      if (!readOnly) {
+        items.push(
+          <div key="s2" className="menu-sep" />,
+          item('Duplicate', () => duplicate([node.id])),
+          item('Bring to front', () => send([{ op: 'toFront', ids: [node.id] }], { label: 'Bring to front' })),
+          item('Delete', () => send([{ op: 'removeNodes', ids: [node.id] }], { label: 'Delete' }), 'danger')
+        );
+      }
+      if (readOnly) items.push(item('Copy', () => (lastCopy = { workspaceId: ws.id, nodes: [node], edges: [] })));
+    } else if (m.kind === 'selection') {
+      items.push(<div key="h" className="menu-title">{m.ids.length} cards</div>);
+      if (!readOnly) {
+        items.push(
+          item('Duplicate', () => duplicate(m.ids)),
+          item('Bring to front', () => send([{ op: 'toFront', ids: m.ids }], { label: 'Bring to front' })),
+          item('Delete', () => send([{ op: 'removeNodes', ids: m.ids }], { label: 'Delete' }), 'danger')
+        );
+      }
+    }
+    if (!items.length) return null;
+    const maxY = wrap.current ? wrap.current.clientHeight - 20 : 600;
+    return (
+      <div className="menu canvas-menu" role="menu" style={{ left: m.x, top: Math.min(m.y, maxY - items.length * 32) }} onMouseDown={(e) => e.stopPropagation()}>
+        {items}
+      </div>
+    );
+  };
+
   const onPaneDoubleClick = (e) => {
     if (readOnly) return;
     if (!(e.target instanceof Element) || !e.target.classList.contains('react-flow__pane')) return;
@@ -530,6 +671,19 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
           addImages(files, rf.screenToFlowPosition({ x: e.clientX, y: e.clientY }));
         }}
       >
+        {renderMenu()}
+        <input
+          ref={fileInput}
+          type="file"
+          accept="image/*"
+          multiple
+          hidden
+          onChange={(e) => {
+            const files = Array.from(e.target.files || []);
+            e.target.value = '';
+            if (files.length) addImages(files, fileAt.current);
+          }}
+        />
         {search && (
           <div className="find-bar nodrag" onKeyDown={(e) => e.stopPropagation()}>
             <input
@@ -576,6 +730,9 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
           onNodeDragStop={onNodeDragStop}
           onSelectionChange={onSelectionChange}
           onEdgeDoubleClick={onEdgeDoubleClick}
+          onPaneContextMenu={onPaneContextMenu}
+          onNodeContextMenu={onNodeContextMenu}
+          onSelectionContextMenu={onSelectionContextMenu}
           connectionMode={ConnectionMode.Loose}
           colorMode={colorMode}
           fitView

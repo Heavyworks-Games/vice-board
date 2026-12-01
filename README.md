@@ -26,14 +26,18 @@ agents (Claude Code, Codex, Antigravity) work on the same boards.
 
 ## Use
 
-1. Install from Vice's Module Library and open **Board**.
-2. **+** next to *Board* adds a game project (boards go to its `vice-board` folder) or any folder
-   that already holds `.canvas` files. *Personal* boards live in Vice's module data.
-3. **New board** → pick a template.
+1. Install from Vice's Module Library and open **Board**. You start in the **Hub**: every project
+   as a card with its pages, open bugs / tasks and who is in it.
+2. **New project** creates a project inside Vice; **Add game folder** uses a game project (its
+   pages go to `<project>/vice-board/`) or any folder that already holds `.canvas` files.
+3. In a project, the left side lists its **pages** (GDD, Bugs, Bugs 2, …): **+** adds a page from
+   a template; double-click a page to rename it; right-click or **⋯** to rename, duplicate or move
+   it to the trash. **← Hub** goes back; the project name at the top switches projects.
 
 | Action | How |
 | --- | --- |
-| New note / bug / task | **N** / **B** / **T**, the toolbar, or double-click the canvas (note) |
+| New note / bug / task | **Right-click** the canvas (or inside a column) → Add here, **N** / **B** / **T**, the toolbar, or double-click the canvas (note) |
+| Card actions | Right-click a card: edit, turn into note / bug / task, duplicate, bring to front, delete |
 | Edit a card | Double-click it, or select it and press **Enter**; **Esc** or **Ctrl+Enter** to finish |
 | Screenshot | **Ctrl+V** anywhere on the board, or drop image files |
 | Link two cards | Drag from a dot on a card's edge to another card; double-click an arrow to label it |
