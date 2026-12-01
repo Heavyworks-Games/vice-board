@@ -22,6 +22,7 @@ export function ListView({ nodes, groupOf, onPatchVice, onReveal }) {
     return nodes
       .filter((n) => {
         const k = kindOf(n);
+        if (n.vice && n.vice.archived) return false;
         if (k !== 'bug' && k !== 'task') return false;
         if (kind !== 'all' && k !== kind) return false;
         const st = (n.vice || {}).status || STATUSES[k][0];
@@ -39,6 +40,7 @@ export function ListView({ nodes, groupOf, onPatchVice, onReveal }) {
     let bugs = 0;
     let tasks = 0;
     for (const n of nodes) {
+      if (n.vice && n.vice.archived) continue;
       const k = kindOf(n);
       const st = (n.vice || {}).status;
       if (k === 'bug' && (!st || st === 'open')) bugs++;

@@ -52,11 +52,11 @@ const backend = require('../backend');
 const call = (m, ...a) => handlers.api({}, m, ...a);
 const tool = (name, args, meta = { agent: 'claude', sessionId: 'sess-1', callId: 'c' + Math.random() }) => exportsMap[`tool:${name}`]({ from: 'agent-tools' }, args, meta);
 
-test('registers six tools with Agent Tools', () => {
+test('registers the agent tools with Agent Tools', () => {
   const reg = calls.find((c) => c[0] === 'agent-tools' && c[1] === 'registerTools');
   assert.ok(reg);
-  assert.deepEqual(reg[2][0].map((t) => t.name), ['topics', 'read', 'search', 'add', 'update', 'link']);
-  for (const t of backend.TOOLS) assert.ok(t.description.length < 260, `${t.name} description stays short`);
+  assert.deepEqual(reg[2][0].map((t) => t.name), ['topics', 'read', 'search', 'add', 'update', 'link', 'group', 'layout', 'archive', 'undo', 'snapshot', 'export', 'changes', 'working']);
+  for (const t of backend.TOOLS) assert.ok(t.description.length < 520, `${t.name} description stays short`);
 });
 
 let wsId;
@@ -82,7 +82,7 @@ test('agent: topics, add a bug with a screenshot into a group, read it back as a
   const list = await tool('topics', {});
   assert.match(list, /Food Cart .*\n- Bugs: 0 cards\n- GDD: 16 cards/);
   const r = await tool('add', { topic: 'Food Cart/Bugs', kind: 'bug', text: 'Player falls through the floor\nJump next to the cart.', severity: 'high', group: 'new', image: shot });
-  const id = /Added bug (\w+)/.exec(r)[1];
+  const id = /- bug (\w+) @/.exec(r)[1];
   assert.match(r, /in "New"/);
   const out = await tool('read', { topic: 'bugs' });
   assert.match(out, new RegExp(`## New \\(group \\w+\\)\\n- \\[bug open high unseen AI edit\\] ${id}: Player falls through the floor / Jump next to the cart\\. \\(images: .*\\.png\\)`));
@@ -103,16 +103,16 @@ test('agent: update status, move between groups, append, link; invalid values ar
   assert.match(after, /## Fixed .*\n- \[bug fixed high unseen AI edit\] \w+: Player falls through the floor \/ Jump next to the cart\. \/ Fixed in 1\.4\.0\.3/);
   await assert.rejects(tool('update', { topic: 'Bugs', id, status: 'done' }), /status for a bug is one of: open, fixed, wontfix/);
   await assert.rejects(tool('update', { topic: 'Bugs', id, group: 'Nope' }), /No group "Nope". Groups: New/);
-  await assert.rejects(tool('read', { topic: 'Missing' }), /No topic "Missing"/);
-  const t = /Added task (\w+)/.exec(await tool('add', { topic: 'Bugs', kind: 'task', text: 'Add floor collider test', assignee: 'ali' }))[1];
+  await assert.rejects(tool('read', { topic: 'Missing' }), /No page "Missing"/);
+  const t = /- task (\w+) @/.exec(await tool('add', { topic: 'Bugs', kind: 'task', text: 'Add floor collider test', assignee: 'ali' }))[1];
   assert.match(await tool('link', { topic: 'Bugs', from: t, to: id, label: 'prevents' }), /Linked/);
-  assert.match(await tool('read', { topic: 'Bugs' }), new RegExp(`- ${t} -> ${id} "prevents"`));
+  assert.match(await tool('read', { topic: 'Bugs' }), new RegExp(`- \\w+: ${t} -> ${id} "prevents"`));
   assert.match(await tool('search', { query: 'collider' }), /Food Cart\/Bugs \w+ \[task todo\]: Add floor collider test/);
 });
 
 test('agent: a new topic is created on add; "Undo AI changes" on the card reverts that session only', async () => {
   const me = { agent: 'claude', sessionId: 'sess-2', callId: 'x' };
-  assert.match(await tool('add', { topic: 'Food Cart/Playtest 12 Dec', kind: 'note', text: 'Menu music too loud' }, me), /\(new topic\)/);
+  assert.match(await tool('add', { topic: 'Food Cart/Playtest 12 Dec', kind: 'note', text: 'Menu music too loud' }, me), /\(new page\)/);
   await tool('add', { topic: 'Food Cart/Playtest 12 Dec', kind: 'note', text: 'Second note' }, me);
   // the user adds a card too
   await call('apply', wsId, 'Playtest 12 Dec', [{ op: 'addNode', node: { type: 'text', text: 'mine', x: 900, y: 900 } }]);
@@ -164,13 +164,14 @@ test('agent: several cards in one call are one undo step, placed without overlap
       { kind: 'note', text: 'Both groups came from the playtest' },
     ],
   }, me);
-  assert.match(r, /Added 3 cards to Food Cart\/Bugs:\n- task \w+: Group A: physics\n- task \w+: Group B: audio\n- note \w+/);
+  assert.match(r, /Added 3 cards to Food Cart\/Bugs:\n- task \w+ @[-\d,]+ \d+x\d+ in "New": Group A: physics\n- task \w+ @[-\d,]+ \d+x\d+ in "New": Group B: audio\n- note \w+/);
   const t = await call('openTopic', wsId, 'Bugs');
   const added = t.nodes.filter((n) => /Group A|Group B|Both groups/.test(n.text || ''));
   assert.equal(added.length, 3);
   for (const a of added) for (const b of added) if (a !== b) assert.ok(a.x >= b.x + b.width || b.x >= a.x + a.width || a.y >= b.y + b.height || b.y >= a.y + a.height, 'no overlap');
   await assert.rejects(tool('add', { topic: 'Bugs', cards: Array.from({ length: 51 }, () => ({ kind: 'note', text: 'x' })) }), /At most 50/);
-  await assert.rejects(tool('add', { topic: 'Bugs', text: 'no kind' }), /kind is required/);
+  assert.match(await tool('add', { topic: 'Bugs', text: 'no kind given' }), /- note \w+/, 'kind defaults to note');
+  await assert.rejects(tool('add', { topic: 'Bugs' }), /Nothing to add/);
   // "Undo AI changes" on the board header: every agent session, newest first
   const before = (await call('openTopic', wsId, 'Bugs')).nodes.length;
   const n = await call('undoAgents', wsId, 'Bugs');
@@ -220,4 +221,210 @@ test('projects that live in Vice; rename a project; duplicate a page', async () 
   assert.equal(await call('renameProject', workspace.id, 'Trailer'), 'Trailer');
   assert.ok((await call('state')).workspaces.some((w) => w.id === workspace.id && w.name === 'Trailer'));
   assert.equal(storage.settings.workspaces.find((w) => w.id === workspace.id).name, 'Trailer', 'persisted');
+});
+
+// ---------------------------------------------------------------- agent tools added in 0.5.0
+// (the report of an agent that built a documentation board: groups, layout, geometry, bulk
+// links / updates, file cards, revisions, archive / undo, staleness, comments, changes, working)
+
+const docsMe = { agent: 'claude', sessionId: 'docs-1', callId: 'd' };
+const docsTool = (name, args) => tool(name, args, docsMe);
+const nodeOf = async (topic, id) => (await call('openTopic', wsId, topic)).nodes.find((n) => n.id === id);
+const idsOf = (r) => [...r.matchAll(/^- \w+ (\w{16}) @/gm)].map((m) => m[1]);
+
+test('agent tools: missing groups are created and grow; cards + links (refs) in one call', async () => {
+  const r = await docsTool('add', {
+    topic: 'Food Cart/Docs',
+    cards: [
+      { ref: 'a', kind: 'spec', text: '# Order system\nHow orders flow.', group: 'Economy', groupColor: 'green' },
+      { ref: 'b', kind: 'decision', text: '# Use a queue\nWe queue orders.', status: 'accepted', group: 'Economy' },
+      { ref: 'c', kind: 'note', text: '# Loans\nInterest per day.', group: 'Loans', parentGroup: 'Economy' },
+      { ref: 'd', kind: 'note', text: '| Item | Price | Stock | Supplier | Notes |\n|---|---|---|---|---|\n| Hot dog with onions | 4.50 | 120 | Butcher Bros | Best seller on the pier |\n| Lemonade large cup | 2.00 | 80 | Fresh Co | Summer only |', group: 'Economy' },
+    ],
+    links: [
+      { from: 'a', to: 'b', label: 'decided by', fromSide: 'right', toSide: 'left' },
+      { from: 'b', to: 'c' },
+    ],
+  });
+  assert.match(r, /\(new page\)/);
+  assert.match(r, /new group \w+ "Economy"/);
+  assert.match(r, /new group \w+ "Loans"/);
+  assert.match(r, /links: \w+, \w+/);
+  const t = await call('openTopic', wsId, 'Docs');
+  const eco = t.nodes.find((n) => n.label === 'Economy');
+  const loans = t.nodes.find((n) => n.label === 'Loans');
+  assert.equal(eco.color, '4');
+  const inside = (n, g) => n.x >= g.x && n.y >= g.y && n.x + n.width <= g.x + g.width && n.y + n.height <= g.y + g.height;
+  for (const n of t.nodes.filter((x) => x.type === 'text')) {
+    const g = /Loans/.test(n.text) ? loans : eco;
+    assert.ok(inside(n, g), `${n.text.slice(0, 12)} fits inside its group (group grew)`);
+  }
+  assert.ok(inside(loans, eco), 'nested group sits inside its parent');
+  const table = t.nodes.find((n) => /Hot dog/.test(n.text));
+  assert.ok(table.width > 260, 'a table card is wider');
+  const e = t.edges.find((x) => x.label === 'decided by');
+  assert.equal(e.fromSide, 'right');
+  assert.equal(e.toSide, 'left');
+  const out = await docsTool('read', { topic: 'Docs' });
+  assert.match(out, /## Economy › Loans \(group/);
+  assert.match(out, /\[decision accepted unseen AI edit\]/);
+  assert.match(out, /\[spec draft unseen AI edit\]/);
+});
+
+test('agent tools: read geometry shows positions, revs and layout warnings; layout moves a group with its cards', async () => {
+  const t0 = await call('openTopic', wsId, 'Docs');
+  const eco = t0.nodes.find((n) => n.label === 'Economy');
+  const kids = t0.nodes.filter((n) => n.id !== eco.id && n.x >= eco.x && n.x + n.width <= eco.x + eco.width && n.y >= eco.y && n.y + n.height <= eco.y + eco.height);
+  const geo = await docsTool('read', { topic: 'Docs', geometry: true });
+  assert.match(geo, new RegExp(`## Economy \\(group ${eco.id} @${eco.x},${eco.y} ${eco.width}x${eco.height} color 4\\)`));
+  assert.match(geo, /@-?\d+,-?\d+ \d+x\d+ rev \d+/);
+  assert.match(geo, /## Layout warnings\n- none/);
+  // move the whole group: cards come along
+  const r = await docsTool('layout', { topic: 'Docs', moves: [{ id: eco.id, dx: 500, dy: 40 }] });
+  assert.match(r, /Layout updated/);
+  const t1 = await call('openTopic', wsId, 'Docs');
+  for (const k of kids) {
+    const now = t1.nodes.find((n) => n.id === k.id);
+    assert.deepEqual([now.x, now.y], [k.x + 500, k.y + 40], 'members moved with the group');
+  }
+  // squeeze a card: the overflow is reported
+  const spec = t1.nodes.find((n) => /Order system/.test(n.text || ''));
+  const squeezed = await docsTool('layout', { topic: 'Docs', moves: [{ id: spec.id, height: 40 }] });
+  assert.match(squeezed, /overflow: card \w+ "Order system" needs ~\d+px height, has 40px/);
+  assert.match(await docsTool('layout', { topic: 'Docs', moves: [{ id: spec.id, fitText: true }] }), /Layout warnings|Layout updated/);
+  // arrange the group in one row and fit
+  const arr = await docsTool('layout', { topic: 'Docs', arrange: { group: 'Economy', mode: 'row' }, fit: ['all'] });
+  assert.match(arr, /group "Economy"/);
+  const t2 = await call('openTopic', wsId, 'Docs');
+  const direct = t2.nodes.filter((n) => n.type === 'text' && !/Loans/.test(n.text));
+  const ys = new Set(direct.map((n) => n.y));
+  assert.equal(ys.size, 1, 'row: same top');
+  const g2 = t2.nodes.find((n) => n.label === 'Economy');
+  for (const n of direct) assert.ok(n.x >= g2.x && n.x + n.width <= g2.x + g2.width, 'fitted group wraps the row');
+  const json = JSON.parse(await docsTool('read', { topic: 'Docs', format: 'json', group: 'Loans' }));
+  assert.ok(json.nodes.every((n) => typeof n.x === 'number' && n.rev));
+  assert.ok(json.nodes.some((n) => n.label === 'Loans'));
+});
+
+test('agent tools: bulk update with revisions; a stale rev is refused', async () => {
+  const t = await call('openTopic', wsId, 'Docs');
+  const [a, b] = t.nodes.filter((n) => n.type === 'text').slice(0, 2);
+  const r = await docsTool('update', {
+    topic: 'Docs',
+    cards: [
+      { id: a.id, color: 'purple', rev: String(a.vice.updatedAt) },
+      { id: b.id, append: '- [ ] follow-up', x: b.x, y: b.y + 10 },
+    ],
+  });
+  assert.match(r, /Updated 2 cards/);
+  assert.equal((await nodeOf('Docs', a.id)).color, '6');
+  // the user edits a card after the agent read it
+  const fresh = await nodeOf('Docs', a.id);
+  await new Promise((res) => setTimeout(res, 5));
+  await call('apply', wsId, 'Docs', [{ op: 'updateNode', id: a.id, patch: { text: 'user rewrote this' } }]);
+  await assert.rejects(docsTool('update', { topic: 'Docs', id: a.id, text: 'agent text', rev: String(fresh.vice.updatedAt) }), /was changed since you read it/);
+  assert.equal((await nodeOf('Docs', a.id)).text, 'user rewrote this', 'the user change survived');
+  // kinds can change
+  assert.match(await docsTool('update', { topic: 'Docs', id: b.id, kind: 'task' }), /kind task/);
+  assert.equal((await nodeOf('Docs', b.id)).vice.status, 'todo');
+});
+
+test('agent tools: file cards, sources and staleness, comments, export', async () => {
+  const src = path.join(project, 'Order.cs');
+  fs.writeFileSync(src, 'class Order {}\n');
+  const r = await docsTool('add', {
+    topic: 'Docs',
+    cards: [
+      { kind: 'file', path: 'Order.cs', line: 12, text: 'Order model' },
+      { kind: 'note', text: '# Order notes\nOrders are queued.', sources: ['Order.cs'], commit: 'abc1234' },
+    ],
+  });
+  const [fileId, noteId] = idsOf(r);
+  const f = await nodeOf('Docs', fileId);
+  assert.equal(f.type, 'file');
+  assert.equal(f.vice.line, 12);
+  assert.ok(path.isAbsolute(f.file.replace(/\//g, path.sep)) || f.file.startsWith('..') === false);
+  assert.match(await docsTool('read', { topic: 'Docs' }), new RegExp(`\\[file[^\\]]*\\] ${fileId}: .*Order\\.cs:12 — Order model`));
+  assert.doesNotMatch(await docsTool('read', { topic: 'Docs' }), /STALE/);
+  fs.writeFileSync(src, 'class Order { int id; }\n');
+  const stale = await docsTool('read', { topic: 'Docs', stale: true });
+  assert.match(stale, new RegExp(`\\[note STALE unseen AI edit\\] ${noteId}`));
+  assert.match(stale, /stale: Order\.cs changed since commit abc1234/);
+  const topicView = await call('openTopic', wsId, 'Docs');
+  assert.match(topicView.stale[noteId], /Order\.cs changed/);
+  await docsTool('update', { topic: 'Docs', id: noteId, refreshSources: true });
+  assert.doesNotMatch(await docsTool('read', { topic: 'Docs', stale: true }), new RegExp(noteId));
+  // comments: the agent replies; people's comments show in read
+  await call('apply', wsId, 'Docs', [{ op: 'updateNode', id: noteId, patch: { vice: { comments: [{ id: 'u1', by: { kind: 'user' }, text: 'Is this still true?', at: Date.now() }] } } }]);
+  await docsTool('update', { topic: 'Docs', id: noteId, comment: 'Yes, checked against Order.cs.' });
+  const withComments = await docsTool('read', { topic: 'Docs' });
+  assert.match(withComments, /> user: Is this still true\?\n\s+> claude: Yes, checked against Order\.cs\./);
+  // export
+  const md = await docsTool('export', { topic: 'Docs' });
+  assert.match(md, /^# Docs/);
+  assert.match(md, /## Economy/);
+  assert.match(md, /### Loans/);
+  assert.match(md, /Spec, Draft/);
+  const outFile = path.join(root, 'out', 'docs.md');
+  assert.match(await docsTool('export', { topic: 'Docs', path: outFile }), /Wrote/);
+  await assert.rejects(docsTool('export', { topic: 'Docs', path: outFile }), /exists; pass overwrite/);
+});
+
+test('agent tools: archive hides and restores; people delete for good; undo only touches the agent\'s own changes', async () => {
+  const r = await docsTool('add', { topic: 'Docs', kind: 'note', text: 'Wrong card' });
+  const [id] = idsOf(r);
+  assert.match(await docsTool('archive', { topic: 'Docs', ids: [id] }), /Archived 1 card/);
+  assert.doesNotMatch(await docsTool('read', { topic: 'Docs' }), /Wrong card/);
+  assert.match(await docsTool('read', { topic: 'Docs' }), /archived card hidden/);
+  assert.match(await docsTool('read', { topic: 'Docs', archived: true }), /\[note archived unseen AI edit\] \w+: Wrong card/);
+  assert.deepEqual((await call('archived', wsId, 'Docs')).map((a) => a.title), ['Wrong card']);
+  await docsTool('archive', { topic: 'Docs', ids: [id], restore: true });
+  assert.match(await docsTool('read', { topic: 'Docs' }), /Wrong card/);
+  await docsTool('archive', { topic: 'Docs', ids: [id] });
+  assert.equal(await call('deleteArchived', wsId, 'Docs', [id]), 1);
+  assert.equal(await nodeOf('Docs', id), undefined);
+  // undo: the agent's latest change only
+  const r2 = await docsTool('add', { topic: 'Docs', kind: 'note', text: 'Temp note' });
+  const [tmp] = idsOf(r2);
+  await call('apply', wsId, 'Docs', [{ op: 'addNode', node: { type: 'text', text: 'user card', x: -900, y: -900 } }]);
+  assert.match(await docsTool('undo', { topic: 'Docs' }), /Undid 1/);
+  const t = await call('openTopic', wsId, 'Docs');
+  assert.ok(!t.nodes.some((n) => n.id === tmp), 'agent card undone');
+  assert.ok(t.nodes.some((n) => n.text === 'user card'), 'user card kept');
+  assert.match(await tool('undo', { topic: 'Docs' }, { agent: 'codex', sessionId: 'other', callId: 'o' }), /Nothing of yours to undo/);
+});
+
+test('agent tools: changes feed with wait; working badges reach the UI; new groups via board_group', async () => {
+  const start = await docsTool('changes', {});
+  const cursor = Number(/cursor: (\d+)/.exec(start)[1]);
+  const waiting = docsTool('changes', { cursor, wait: 5, topic: 'Docs' });
+  setTimeout(() => call('apply', wsId, 'Docs', [{ op: 'addNode', node: { type: 'text', text: 'Live user note', x: -500, y: -500 } }], { label: 'Add note' }), 50);
+  const got = await waiting;
+  assert.match(got, /Food Cart\/Docs: Add note — \w+ "Live user note"/);
+  const next = Number(/cursor: (\d+)/.exec(got)[1]);
+  assert.ok(next > cursor);
+  assert.match(await docsTool('changes', { cursor: next }), /No changes by the user/);
+  // agents' own changes are not in the feed, they flash on the board instead
+  sent.length = 0;
+  await docsTool('add', { topic: 'Docs', kind: 'note', text: 'agent note' });
+  assert.match(await docsTool('changes', { cursor: next }), /No changes by the user/);
+  assert.ok(sent.some(([ch, p]) => ch === 'agent-touch' && p.topic === 'Docs' && p.ids.length), 'UI flashes agent edits');
+  // working
+  const t = await call('openTopic', wsId, 'Docs');
+  const some = t.nodes.find((n) => n.type === 'text');
+  sent.length = 0;
+  assert.match(await docsTool('working', { topic: 'Docs', ids: [some.id], note: 'rewriting' }), /Showing "working"/);
+  const w = sent.find(([ch]) => ch === 'working');
+  assert.deepEqual(w[1].items[0].ids, [some.id]);
+  assert.equal(w[1].items[0].note, 'rewriting');
+  assert.equal((await call('openTopic', wsId, 'Docs')).working.length, 1);
+  await docsTool('working', { topic: 'Docs', on: false });
+  assert.equal((await call('openTopic', wsId, 'Docs')).working.length, 0);
+  // board_group
+  const g = await docsTool('group', { topic: 'Docs', groups: [{ label: 'Audio', color: 'cyan' }, { label: 'Music', parent: 'Audio' }] });
+  assert.match(g, /"Audio"/);
+  assert.match(g, /"Music"/);
+  await assert.rejects(docsTool('group', { topic: 'Docs', label: 'Audio' }), /already exists/);
+  const fit = await docsTool('group', { topic: 'Docs', id: 'Audio', fit: true, label: 'Sound' });
+  assert.match(fit, /"Sound"/);
 });

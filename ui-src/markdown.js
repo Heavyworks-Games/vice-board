@@ -14,6 +14,14 @@ function inline(s) {
   return t;
 }
 
+const SEP = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+const isRow = (l) => /^\s*\|.*\|\s*$/.test(l) || (/\|/.test(l) && /^\s*[^|]+\|/.test(l) && !/^\s*[-*+>#]/.test(l));
+/** Cells of a "| a | b |" row ("\|" stays a literal pipe). */
+function cells(l) {
+  const t = l.trim().replace(/^\|/, '').replace(/\|$/, '');
+  return t.split(/(?<!\\)\|/).map((c) => c.trim().replace(/\\\|/g, '|'));
+}
+
 export function renderMarkdown(src) {
   const lines = String(src || '').split(/\r?\n/);
   const out = [];
@@ -25,6 +33,33 @@ export function renderMarkdown(src) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     let m;
+    // fenced code: kept as is (no wrapping), until the closing fence
+    if (/^\s*```/.test(line)) {
+      close();
+      const code = [];
+      let j = i + 1;
+      while (j < lines.length && !/^\s*```/.test(lines[j])) code.push(lines[j++]);
+      out.push(`<pre><code>${esc(code.join('\n'))}</code></pre>`);
+      i = j;
+      continue;
+    }
+    // table: a | row followed by a |---|---| separator
+    if (isRow(line) && i + 1 < lines.length && SEP.test(lines[i + 1])) {
+      close();
+      const align = cells(lines[i + 1]).map((c) => (/^:-+:$/.test(c) ? 'center' : /-+:$/.test(c) ? 'right' : ''));
+      const td = (tag, c, k) => `<${tag}${align[k] ? ` style="text-align:${align[k]}"` : ''}>${inline(c)}</${tag}>`;
+      const head = cells(line);
+      const rows = [];
+      let j = i + 2;
+      while (j < lines.length && isRow(lines[j])) rows.push(cells(lines[j++]));
+      out.push(
+        `<div class="md-table"><table><thead><tr>${head.map((c, k) => td('th', c, k)).join('')}</tr></thead><tbody>${rows
+          .map((r) => `<tr>${head.map((_h, k) => td('td', r[k] || '', k)).join('')}</tr>`)
+          .join('')}</tbody></table></div>`
+      );
+      i = j - 1;
+      continue;
+    }
     if ((m = /^(#{1,6})\s+(.*)$/.exec(line))) {
       close();
       const lvl = Math.min(m[1].length, 4);

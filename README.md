@@ -81,21 +81,31 @@ With Agent Tools installed, agents get:
 
 | Tool | Does |
 | --- | --- |
-| `board_topics` | Workspaces and boards with card, open bug and open task counts |
-| `board_read` | A board as an outline: groups, cards (id, kind, status, text), links, and absolute image paths; `images: true` also returns up to 6 screenshots inline for agents that can't open files |
-| `board_search` | Text search across boards, optional kind / status filter |
-| `board_add` | Add a note, bug, task or link, optionally into a group, optionally with an image file; `cards: [...]` adds up to 50 in one call (one undo step) |
-| `board_update` | Change text (replace or append), status, severity, assignee, due date, or move into a group |
-| `board_link` | Arrow between two cards, with an optional label |
+| `board_topics` | Projects and their pages with card, open bug and open task counts |
+| `board_read` | A page as an outline: groups (nested as "Economy › Loans"), cards (id, kind, status, text, comments), links, image paths. `geometry: true` adds x / y / size / color / rev per card plus layout warnings (overlaps, cards crossing a group border, text that overflows its card). Filters: `group`, `kinds`, `status`, `unseen` (AI edits the user hasn't looked at), `since`, `stale`, `archived`. `format: "json"` or `"markdown"`. `images: true` inlines screenshots |
+| `board_search` | Text search across boards (cards and comments), optional kind / status filter |
+| `board_add` | Add notes, bugs, tasks, decisions (ADR), specs, links and file cards (a code / doc file + line that opens in VS Code / Cursor). Sized to fit their text (tables and code get wider cards), placed automatically or at x / y. A missing group is created (`parentGroup` nests it) and groups grow to fit. Up to 50 cards per call, each with a `ref`, and `links: [...]` between refs in the same call. `sources` + `commit` make a card stale when those files change |
+| `board_update` | One card or `cards: [...]`: text, kind, status, severity, assignee, due, color, position / size (`fitText`), group, comment, sources. `rev` from `board_read` refuses the update if the user changed the card meanwhile |
+| `board_link` | One arrow or `links: [...]`, with label, color and `fromSide` / `toSide`; `unlink` removes arrows |
+| `board_group` | Create or change groups: label, color, nested in a parent, position, size, `fit` to the content |
+| `board_layout` | Move / resize cards and groups (a group carries its cards), arrange a group as grid / columns / row / column, fit groups to their content |
+| `board_archive` | Archive cards (hidden, restorable); the user deletes them for good from *Archived cards* in the page menu |
+| `board_undo` | Undo the agent's own latest changes on a page |
+| `board_snapshot` | A PNG of the page (or a group / some cards) as laid out, with overflowing cards marked |
+| `board_export` | The page as a Markdown document, optionally written to a .md file |
+| `board_changes` | What the user changed or commented since a cursor; `wait` follows the user live |
+| `board_working` | Shows "Claude working…" on the cards the agent is busy with |
 
-Agents cannot delete cards. Example prompt: *"Read the Bugs board, look at the screenshots, and
-group the open bugs by likely cause. Add a task for each group."*
+Agents never delete: they archive, and every agent change can be undone (*Undo all AI changes*).
+Cards an agent changes flash on the board; the activity card in the agent's terminal fades out
+30 seconds after its last change. Example prompt: *"Read the Bugs board, look at the screenshots,
+and group the open bugs by likely cause. Add a task for each group."*
 
 ## File format
 
 Standard JSON Canvas 1.0. Board-specific data lives under one extra key per node, `vice`
-(`kind`, `status`, `severity`, `assignee`, `due`, `images`, `createdAt`, `updatedAt`, `by`,
-`seen`), which other JSON Canvas apps ignore. Changes made outside Board (git pull, an editor,
+(`kind`, `status`, `severity`, `assignee`, `due`, `images`, `comments`, `sources`, `commit`,
+`line`, `caption`, `archived`, `createdAt`, `updatedAt`, `by`, `seen`), which other JSON Canvas apps ignore. Changes made outside Board (git pull, an editor,
 an agent editing the file directly) are picked up automatically.
 
 ## Development

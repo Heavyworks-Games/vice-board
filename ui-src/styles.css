@@ -1844,3 +1844,355 @@ button.crumb:hover {
   text-transform: uppercase;
   color: var(--muted);
 }
+
+/* ---------------------------------------------------------------- 0.5: decisions, specs, files */
+.card.k-decision {
+  --card-color: color-mix(in srgb, var(--accent) 45%, #8e4ec6);
+}
+.card.k-spec {
+  --card-color: color-mix(in srgb, var(--success) 60%, var(--accent));
+}
+.kind-dot.k-decision {
+  background: color-mix(in srgb, var(--accent) 45%, #8e4ec6);
+}
+.kind-dot.k-spec {
+  background: color-mix(in srgb, var(--success) 60%, var(--accent));
+}
+.s-proposed,
+.s-draft {
+  color: var(--text2);
+  background: color-mix(in srgb, var(--text) 9%, transparent);
+}
+.s-review {
+  color: var(--doing);
+  background: color-mix(in srgb, var(--doing) 15%, transparent);
+}
+.s-accepted,
+.s-final {
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 15%, transparent);
+}
+.s-rejected {
+  color: var(--bug);
+  background: color-mix(in srgb, var(--bug) 12%, transparent);
+}
+.s-superseded {
+  color: var(--muted);
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  text-decoration: line-through;
+}
+.card.st-rejected,
+.card.st-superseded {
+  opacity: 0.72;
+}
+.card.k-file {
+  padding: 12px 14px;
+  gap: 6px;
+  justify-content: center;
+  cursor: default;
+}
+.card.k-file.missing {
+  border-style: dashed;
+}
+.file-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.file-icon {
+  flex-shrink: 0;
+  width: 34px;
+  height: 40px;
+  border-radius: 6px;
+  display: grid;
+  place-items: end center;
+  padding-bottom: 6px;
+  font-size: 9px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--card-color, var(--accent));
+  background: color-mix(in srgb, var(--card-color, var(--accent)) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--card-color, var(--accent)) 35%, transparent);
+}
+.file-names {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.file-name {
+  font-weight: 650;
+  font-size: 13.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-line {
+  color: var(--muted);
+  font-weight: 500;
+}
+.file-folder {
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+.file-caption {
+  font-size: 12.5px;
+  color: var(--text2);
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+}
+
+/* badges: AI working, stale sources, comments */
+.badges {
+  position: absolute;
+  left: 8px;
+  bottom: 7px;
+  z-index: 2;
+  display: flex;
+  gap: 5px;
+  max-width: calc(100% - 16px);
+  pointer-events: none;
+}
+.badge {
+  pointer-events: auto;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 650;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border: 1px solid transparent;
+}
+.badge.working {
+  color: #fff;
+  background: var(--ai);
+  max-width: 100%;
+}
+.badge.working .pulse {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #fff;
+  animation: badge-pulse 1.1s ease-in-out infinite;
+  flex-shrink: 0;
+}
+@keyframes badge-pulse {
+  50% {
+    opacity: 0.25;
+  }
+}
+.badge.stale {
+  color: color-mix(in srgb, #e2a336 80%, var(--text));
+  background: color-mix(in srgb, #e2a336 16%, var(--card));
+  border-color: color-mix(in srgb, #e2a336 40%, transparent);
+}
+.badge.comments {
+  color: var(--text2);
+  background: color-mix(in srgb, var(--text) 9%, var(--card));
+}
+.badge:is(button):hover {
+  filter: brightness(1.15);
+}
+
+/* an agent just changed these cards */
+.react-flow__node.flash .card {
+  animation: card-flash 1.6s ease-out;
+}
+@keyframes card-flash {
+  0% {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--ai) 75%, transparent), var(--shadow);
+    transform: scale(1.015);
+  }
+  100% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--ai) 0%, transparent), var(--shadow);
+    transform: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .react-flow__node.flash .card,
+  .badge.working .pulse {
+    animation: none;
+  }
+}
+
+/* comments panel */
+.comments-panel {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  bottom: 12px;
+  z-index: 30;
+  width: min(340px, calc(100% - 24px));
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+}
+.comments-panel header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.cp-title {
+  flex: 1;
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cp-list {
+  flex: 1;
+  overflow: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.cp-empty {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.cp-item {
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--elevated);
+}
+.cp-item.agent {
+  background: color-mix(in srgb, var(--ai) 12%, var(--elevated));
+}
+.cp-meta {
+  font-size: 11px;
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+.cp-meta b {
+  color: var(--text2);
+}
+.cp-text {
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.cp-new {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+}
+.cp-new textarea {
+  min-height: 64px;
+  resize: vertical;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+.cp-new .btn {
+  align-self: flex-end;
+}
+
+/* archived cards */
+.archived-modal {
+  width: min(560px, calc(100vw - 32px));
+}
+.archived-list {
+  list-style: none;
+  margin: 10px 0;
+  padding: 0;
+  max-height: 50vh;
+  overflow: auto;
+}
+.archived-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 4px;
+  border-bottom: 1px solid var(--border);
+}
+.arch-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.arch-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* Markdown tables and code blocks inside cards */
+.md .md-table {
+  margin: 6px 0;
+  overflow-x: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+}
+.md table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.md th,
+.md td {
+  padding: 5px 9px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
+}
+.md td + td,
+.md th + th {
+  border-left: 1px solid var(--border);
+}
+.md thead th {
+  font-weight: 650;
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  white-space: nowrap;
+}
+.md tbody tr:last-child td {
+  border-bottom: 0;
+}
+.md tbody tr:nth-child(even) td {
+  background: color-mix(in srgb, var(--text) 2.5%, transparent);
+}
+.md pre {
+  margin: 6px 0;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--bg) 70%, transparent);
+  border: 1px solid var(--border);
+  overflow-x: auto;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.md pre code {
+  padding: 0;
+  background: none;
+  white-space: pre;
+}
+.card.k-file {
+  --card-color: var(--accent);
+}

@@ -143,7 +143,7 @@ test('outline: sections, statuses, absolute image paths, filters', () => {
   assert.match(o, /# Bugs \(vice-board\/Bugs.canvas\): 3 cards, 1 open bug/);
   assert.match(o, /## Confirmed \(group g1\)\n- \[bug open high\] b1: Falls through floor \/ steps: jump at the cart \(images: .*1\.png\)/);
   assert.ok(o.includes(path.resolve(dir, 'assets/bugs/2.png')));
-  assert.match(o, /- t1 -> b1 "fixes"/);
+  assert.match(o, /- \S+: t1 -> b1 "fixes"/);
   const open = outline(doc, { dir, name: 'Bugs', statuses: ['open'] });
   assert.ok(!open.includes('t1:'));
   assert.equal(summary(doc).openBugs, 1);

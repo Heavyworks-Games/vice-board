@@ -9,8 +9,11 @@ const vice = require('vice');
 const { ipcMain, dialog, shell, app } = require('electron');
 
 const C = require('./lib/canvas');
-const { outline, summary, oneLine } = require('./lib/outline');
-const { place, sizeForText, overlaps } = require('./lib/layout');
+const { summary } = require('./lib/outline');
+const { place, overlaps } = require('./lib/layout');
+const { createTools } = require('./lib/tools');
+const { ChangeLog } = require('./lib/changes');
+const { staleMap, record: recordSources } = require('./lib/sources');
 const { Workspace, BOARD_DIR } = require('./lib/workspace');
 const { TEMPLATES } = require('./lib/templates');
 const { toMarkdown } = require('./lib/export');
@@ -20,9 +23,6 @@ const PERSONAL_ID = 'personal';
 const WRITE_ROLES = new Set(['owner', 'editor']);
 const MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', svg: 'image/svg+xml', avif: 'image/avif' };
 const MAX_ASSET_BYTES = 25 * 1024 * 1024;
-const MAX_INLINE_IMAGES = 6;
-const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024;
-const MAX_BATCH = 50;
 
 // ------------------------------------------------------------------------------ settings
 
@@ -42,6 +42,10 @@ function saveSettings(patch) {
 // ------------------------------------------------------------------------------ workspaces
 
 const workspaces = new Map(); // id -> Workspace
+const changeLog = new ChangeLog(); // people's changes, for board_changes
+/** "AI working" badges: workspaceId/topic -> Map(sessionKey -> { ids, agent, note, until, timer }) */
+const workingNow = new Map();
+const WORKING_MS = 120_000;
 
 function wsHooks() {
   return {
@@ -49,6 +53,7 @@ function wsHooks() {
       const sp = spaces.get(ws.id);
       if (sp && !(info && (info.remote || info.meta || info.saveError))) sp.onLocalChange(topic);
       broadcastTopic(ws, topic, store, info);
+      noteChange(ws, topic, info || {});
     },
     onTopicsChange: (ws) => {
       const sp = spaces.get(ws.id);
@@ -56,6 +61,20 @@ function wsHooks() {
       safeSend('topics', { workspaceId: ws.id });
     },
   };
+}
+
+/** People's changes go to the change log (board_changes); agents' changes flash on the board. */
+function noteChange(ws, topic, info) {
+  if (info.saveError || info.seen || info.meta) return;
+  const actor = info.actor || null;
+  if (actor && actor.kind === 'agent') {
+    if (Array.isArray(info.ids) && info.ids.length) safeSend('agent-touch', { workspaceId: ws.id, topic, ids: info.ids.slice(0, 100), agent: actor.agent || 'agent' });
+    return;
+  }
+  let label = info.label || 'Edit';
+  if (info.remote) label = 'Changed by a teammate';
+  else if (info.external) label = 'File changed outside Board';
+  changeLog.record({ workspaceId: ws.id, workspace: ws.name, topic, label, ids: info.ids || [] });
 }
 
 function personalDef() {
@@ -140,8 +159,38 @@ function topicPayload(ws, topic, store, extra = {}) {
     canRedo: store.canRedo(),
     loadError: store.loadError,
     shared: shareView(ws),
+    stale: staleOf(ws, store),
+    working: workingPayload(ws, topic).items,
     ...extra,
   };
+}
+
+/** { cardId: "Assets/Order.cs changed" } for cards whose source files changed. */
+function staleOf(ws, store) {
+  try {
+    return Object.fromEntries(staleMap(store.nodes, ws.projectPath || ws.dir));
+  } catch {
+    return {};
+  }
+}
+
+/** An editor CLI on PATH that can open file:line (VS Code, Cursor), or null. */
+let editorCli;
+function findEditorCli() {
+  if (editorCli !== undefined) return editorCli;
+  editorCli = null;
+  const names = process.platform === 'win32' ? ['code.cmd', 'cursor.cmd'] : ['code', 'cursor'];
+  for (const dir of String(process.env.PATH || '').split(path.delimiter)) {
+    for (const n of names) {
+      const p = path.join(dir, n);
+      try {
+        if (dir && fs.statSync(p).isFile()) return (editorCli = p);
+      } catch {
+        /* next */
+      }
+    }
+  }
+  return editorCli;
 }
 
 // ------------------------------------------------------------------------------ sharing (Sync module)
@@ -481,6 +530,68 @@ const api = {
     fs.mkdirSync(ws.dir, { recursive: true });
     return shell.openPath(ws.dir);
   },
+  /** A file card: open the file in VS Code / Cursor at its line when available, else with its default app. */
+  openFile(workspaceId, file, line) {
+    const ws = getWs(workspaceId);
+    const abs = path.isAbsolute(String(file)) ? path.normalize(String(file)) : path.resolve(ws.dir, String(file));
+    if (!fs.existsSync(abs)) throw new Error(`File not found: ${abs}`);
+    const cli = findEditorCli();
+    if (cli) {
+      const { spawn } = require('child_process');
+      const target = line ? `${abs}:${Math.max(1, Number(line) || 1)}` : abs;
+      const p = spawn(cli, ['-g', target], { detached: true, stdio: 'ignore', shell: process.platform === 'win32', windowsHide: true });
+      p.on('error', () => shell.openPath(abs));
+      p.unref();
+      return true;
+    }
+    return shell.openPath(abs);
+  },
+  showFile(workspaceId, file) {
+    const ws = getWs(workspaceId);
+    shell.showItemInFolder(path.isAbsolute(String(file)) ? path.normalize(String(file)) : path.resolve(ws.dir, String(file)));
+    return true;
+  },
+  /** Archived cards of a page, for the "Archived" panel. */
+  archived(workspaceId, topic) {
+    const store = getWs(workspaceId).store(topic);
+    return store.nodes.filter((n) => n.vice && n.vice.archived).map((n) => ({ id: n.id, kind: C.kindOf(n), title: C.titleOf(n) || n.label || '', archivedAt: n.vice.archivedAt || null, by: n.vice.by || null }));
+  },
+  /** Delete archived cards for good (people only). */
+  deleteArchived(workspaceId, topic, ids) {
+    const ws = getWs(workspaceId);
+    assertWritable(ws);
+    const store = ws.store(topic);
+    const list = (Array.isArray(ids) ? ids : []).filter((id) => {
+      const n = store.node(id);
+      return n && n.vice && n.vice.archived;
+    });
+    if (!list.length) return 0;
+    store.apply([{ op: 'removeNodes', ids: list }], { kind: 'user' }, { label: 'Delete archived cards' });
+    return list.length;
+  },
+  /** Mark cards up to date with their source files again. */
+  refreshSources(workspaceId, topic, ids) {
+    const ws = getWs(workspaceId);
+    assertWritable(ws);
+    const store = ws.store(topic);
+    const root = ws.projectPath || ws.dir;
+    const ops = [];
+    for (const id of Array.isArray(ids) ? ids : []) {
+      const n = store.node(id);
+      if (!n || !n.vice || !Array.isArray(n.vice.sources)) continue;
+      const fresh = [];
+      for (const s of n.vice.sources) {
+        try {
+          fresh.push(...recordSources([s.path], root));
+        } catch {
+          /* deleted: drop it */
+        }
+      }
+      ops.push({ op: 'updateNode', id, patch: { vice: { sources: fresh.length ? fresh : null } } });
+    }
+    if (ops.length) store.apply(ops, { kind: 'user' }, { label: 'Mark up to date' });
+    return ops.length;
+  },
   openUrl(url) {
     if (!/^https?:\/\//i.test(String(url || ''))) throw new Error('Only http(s) links can be opened');
     return shell.openExternal(String(url));
@@ -567,76 +678,10 @@ function activityAvailable() {
   return !!(vice.activity && typeof vice.activity.show === 'function') && getSettings().showActivity !== false;
 }
 
-/** "Bugs", "Food Cart/Bugs", or { workspace, topic } -> { ws, topic | null }. */
-function resolveTopic(args = {}, { mustExist = true } = {}) {
-  let wsName = args.workspace ? String(args.workspace) : '';
-  let topic = String(args.topic || '').trim();
-  if (!wsName && topic.includes('/')) {
-    const i = topic.lastIndexOf('/');
-    wsName = topic.slice(0, i).trim();
-    topic = topic.slice(i + 1).trim();
-  }
-  let candidates = [...workspaces.values()];
-  if (wsName) {
-    const w = wsName.toLowerCase();
-    candidates = candidates.filter((ws) => ws.name.toLowerCase() === w || ws.id === wsName || (ws.projectPath && ws.projectPath.toLowerCase() === w));
-    if (!candidates.length) throw new Error(`Unknown workspace "${wsName}". Workspaces: ${[...workspaces.values()].map((w2) => w2.name).join(', ')}.`);
-  }
-  if (!topic) throw new Error('Give a topic (board) name. Call board_topics to list them.');
-  const hits = candidates.map((ws) => ({ ws, topic: ws.findTopic(topic) })).filter((h) => h.topic);
-  if (hits.length === 1) return hits[0];
-  if (hits.length > 1) throw new Error(`"${topic}" exists in several workspaces (${hits.map((h) => h.ws.name).join(', ')}); pass "<workspace>/${topic}".`);
-  if (mustExist) throw new Error(`No topic "${topic}". Call board_topics to list topics.`);
-  if (candidates.length !== 1 && !wsName) {
-    const projects = candidates.filter((w) => w.id !== PERSONAL_ID);
-    if (projects.length === 1) return { ws: projects[0], topic: null, name: topic };
-    throw new Error(`Topic "${topic}" does not exist yet; say which workspace to create it in ("<workspace>/${topic}"). Workspaces: ${candidates.map((w) => w.name).join(', ')}.`);
-  }
-  return { ws: candidates[0], topic: null, name: topic };
-}
-
-function agentActor(meta = {}) {
-  return { kind: 'agent', agent: meta.agent || 'agent', sessionId: meta.sessionId || meta.callId || 'agent' };
-}
-
-function findGroup(store, ref) {
-  if (!ref) return null;
-  const r = String(ref).trim().toLowerCase();
-  const groups = store.nodes.filter((n) => n.type === 'group');
-  const g = groups.find((x) => x.id === ref) || groups.find((x) => (x.label || '').trim().toLowerCase() === r);
-  if (!g) throw new Error(`No group "${ref}". Groups: ${groups.map((x) => `${x.label || '(untitled)'} (${x.id})`).join(', ') || 'none'}.`);
-  return g;
-}
-
-function cardText(args) {
-  const text = String(args.text || '').trim();
-  if (!text) throw new Error('text is required');
-  return text;
-}
-
-function viceFields(args, kind) {
-  const v = {};
-  if (kind === 'bug' || kind === 'task') v.kind = kind;
-  if (args.status != null) {
-    const allowed = C.STATUSES[kind];
-    if (!allowed) throw new Error(`status applies to bugs and tasks, not ${kind}`);
-    if (!allowed.includes(args.status)) throw new Error(`status for a ${kind} is one of: ${allowed.join(', ')}`);
-    v.status = args.status;
-  } else if (kind === 'bug') v.status = 'open';
-  else if (kind === 'task') v.status = 'todo';
-  if (args.severity != null) {
-    if (kind !== 'bug') throw new Error('severity applies to bugs');
-    if (!C.SEVERITIES.includes(args.severity)) throw new Error(`severity is one of: ${C.SEVERITIES.join(', ')}`);
-    v.severity = args.severity;
-  }
-  if (args.assignee != null) v.assignee = String(args.assignee).slice(0, 60);
-  if (args.due != null) v.due = String(args.due).slice(0, 30);
-  return v;
-}
-
 // --- activity cards: one per (agent session, topic), listing what the agent changed, with Undo
 
-const agentCards = new Map(); // cardId -> { ws, topic, sessionId, items: [] }
+const agentCards = new Map(); // cardId -> { ws, topic, sessionId, items: [], closeTimer }
+const CARD_FADE_MS = 30_000;
 
 function cardIdFor(ws, topic, sessionId) {
   return 'agent-' + crypto.createHash('sha1').update(`${ws.id}\n${topic}\n${sessionId}`).digest('hex').slice(0, 16);
@@ -649,10 +694,21 @@ function noteAgentChange(ws, topic, meta, label, detail) {
   let c = agentCards.get(id);
   const fresh = !c;
   if (!c) {
-    c = { ws, topic, sessionId: agentActor(meta).sessionId, items: [] };
+    c = { ws, topic, sessionId: (meta && (meta.sessionId || meta.callId)) || 'agent', items: [] };
     agentCards.set(id, c);
   }
   c.items.push({ id: String(c.items.length + 1), label, detail: detail ? clip(detail, 90) : undefined, status: 'done' });
+  // fades away 30 s after the agent's last change (Open board / Undo AI changes stay in the page header)
+  clearTimeout(c.closeTimer);
+  c.closeTimer = setTimeout(() => {
+    agentCards.delete(id);
+    try {
+      vice.activity.close(id);
+    } catch {
+      /* ignore */
+    }
+  }, CARD_FADE_MS);
+  if (c.closeTimer.unref) c.closeTimer.unref();
   const card = {
     title: 'Board',
     subtitle: `${ws.name} · ${topic}`,
@@ -695,302 +751,57 @@ if (typeof vice.on === 'function') {
         /* ignore */
       }
     } else if (actionId === 'vice:dismiss') {
+      clearTimeout(c.closeTimer);
       agentCards.delete(cardId);
     }
   });
 }
 
-/**
- * One card for board_add: validates, places it (after the cards already queued in `ops`) and
- * queues its ops. Returns { kind, node, group }.
- */
-function buildCard(ws, topic, store, args, ops) {
-  const kind = String(args.kind || 'note');
-  if (!['note', 'bug', 'task', 'link'].includes(kind)) throw new Error('kind is one of: note, bug, task, link');
-  const pendingNodes = () => store.nodes.concat(ops.filter((o) => o.op === 'addNode').map((o) => o.node));
-  const pendingGroup = (g) => {
-    if (!g) return g;
-    const grown = ops.filter((o) => o.op === 'updateNode' && o.id === g.id).pop();
-    return grown ? { ...g, ...grown.patch } : g;
-  };
-  const group = pendingGroup(findGroup(store, args.group));
-  let node;
-  if (kind === 'link') {
-    const url = String(args.url || '').trim();
-    if (!/^https?:\/\//i.test(url)) throw new Error('url must start with http:// or https://');
-    node = { type: 'link', url, width: 300, height: 160 };
-  } else {
-    const text = cardText(args);
-    const size = sizeForText(text, kind);
-    node = { type: 'text', text, ...size, vice: viceFields(args, kind) };
-  }
-  if (args.image) {
-    const rel = ws.importAsset(topic, args.image);
-    if (kind === 'bug' || kind === 'task') {
-      node.vice = { ...(node.vice || {}), images: [rel] };
-      node.height = Math.max(node.height, 260);
-    } else {
-      const pos = place(pendingNodes(), { width: 360, height: 220, group });
-      ops.push({ op: 'addNode', node: { id: C.newId(), type: 'file', file: rel, x: pos.x, y: pos.y, width: 360, height: 220 } });
-      if (group && pos.groupHeight) ops.push({ op: 'updateNode', id: group.id, patch: { height: pos.groupHeight } });
-    }
-  }
-  const g2 = pendingGroup(group);
-  const pos = place(pendingNodes(), { width: node.width, height: node.height, group: g2 });
-  node = { id: C.newId(), ...node, x: pos.x, y: pos.y };
-  ops.push({ op: 'addNode', node });
-  if (g2 && pos.groupHeight) ops.push({ op: 'updateNode', id: g2.id, patch: { height: pos.groupHeight } });
-  return { kind, node, group: g2 };
+// ------------------------------------------------------------------------------ agent tools
+
+
+
+function workingPayload(ws, topic) {
+  const m = workingNow.get(`${ws.id}/${topic}`);
+  const now = Date.now();
+  const items = m ? [...m.values()].filter((w) => w.until > now).map(({ timer, ...w }) => w) : []; // eslint-disable-line no-unused-vars
+  return { workspaceId: ws.id, topic, items };
 }
 
-const TOOLS = [
-  {
-    name: 'topics',
-    description: 'List Board workspaces and topics (design boards, bug lists, task lists) with card / open bug / open task counts.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'read',
-    description:
-      'Read one board as an outline: groups, cards (id, kind, status, text), links. Image cards and bug screenshots are listed as absolute file paths; open them with your file viewer to see them.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        topic: { type: 'string', description: 'Topic name, or "<workspace>/<topic>".' },
-        kinds: { type: 'array', items: { type: 'string', enum: ['note', 'image', 'file', 'link', 'bug', 'task'] } },
-        status: { type: 'array', items: { type: 'string', enum: ['open', 'fixed', 'wontfix', 'todo', 'doing', 'done'] } },
-        full: { type: 'boolean', description: 'Full card text (default: first 280 characters).' },
-        images: { type: 'boolean', description: 'Also return up to 6 screenshots inline (if you cannot open files).' },
-      },
-      required: ['topic'],
-    },
-  },
-  {
-    name: 'search',
-    description: 'Search card text across all boards. Optional kind / status filters.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string' },
-        kind: { type: 'string', enum: ['note', 'link', 'bug', 'task', 'image'] },
-        status: { type: 'string' },
-      },
-      required: ['query'],
-    },
-  },
-  {
-    name: 'add',
-    description:
-      'Add cards to a board (created if missing): note, bug or task (Markdown, first line = title) or link, placed automatically, optionally in a group, with an image file. Several at once: cards[].',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        topic: { type: 'string' },
-        cards: { type: 'array', maxItems: 50, items: { type: 'object' }, description: 'Several cards, each with the fields below (kind, text, group, ...).' },
-        kind: { type: 'string', enum: ['note', 'bug', 'task', 'link'] },
-        text: { type: 'string', description: 'Markdown. For a link: an optional caption.' },
-        url: { type: 'string', description: 'For kind=link.' },
-        group: { type: 'string', description: 'Group label or id.' },
-        status: { type: 'string' },
-        severity: { type: 'string', enum: ['low', 'normal', 'high', 'critical'] },
-        assignee: { type: 'string' },
-        due: { type: 'string' },
-        image: { type: 'string', description: 'Absolute path of an image to attach (copied into the board).' },
-      },
-      required: ['topic'],
-    },
-  },
-  {
-    name: 'update',
-    description: 'Change a card: text (replace or append), status, severity, assignee, due, or move it into a group. Never deletes.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        topic: { type: 'string' },
-        id: { type: 'string', description: 'Card id from board_read.' },
-        text: { type: 'string', description: 'New full text.' },
-        append: { type: 'string', description: 'Text added below the current text.' },
-        status: { type: 'string' },
-        severity: { type: 'string', enum: ['low', 'normal', 'high', 'critical'] },
-        assignee: { type: 'string' },
-        due: { type: 'string' },
-        group: { type: 'string', description: 'Move into this group (label or id).' },
-      },
-      required: ['topic', 'id'],
-    },
-  },
-  {
-    name: 'link',
-    description: 'Draw an arrow between two cards on the same board, with an optional label.',
-    inputSchema: {
-      type: 'object',
-      properties: { topic: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' }, label: { type: 'string' } },
-      required: ['topic', 'from', 'to'],
-    },
-  },
-];
+function setWorking(ws, topic, ids, on, meta = {}, text = '') {
+  const key = `${ws.id}/${topic}`;
+  const who = meta.sessionId || meta.callId || 'agent';
+  let m = workingNow.get(key);
+  if (!m) workingNow.set(key, (m = new Map()));
+  const prev = m.get(who);
+  if (prev) clearTimeout(prev.timer);
+  if (on) {
+    const w = { ids, agent: meta.agent || 'agent', note: text, until: Date.now() + WORKING_MS };
+    w.timer = setTimeout(() => {
+      m.delete(who);
+      safeSend('working', workingPayload(ws, topic));
+    }, WORKING_MS);
+    if (w.timer.unref) w.timer.unref();
+    m.set(who, w);
+  } else m.delete(who);
+  safeSend('working', workingPayload(ws, topic));
+}
 
-const tools = {
-  topics() {
-    const lines = [];
-    for (const ws of workspaces.values()) {
-      const topics = ws.topics();
-      lines.push(`${ws.name}${ws.projectPath ? ` (${ws.projectPath})` : ''}: ${topics.length ? '' : 'no topics yet'}`);
-      for (const t of topics) lines.push(`- ${t.name}: ${t.text}${t.error ? ` (unreadable: ${t.error})` : ''}`);
-    }
-    return lines.join('\n');
-  },
+let snapshotLib = null;
+function renderSnapshot(doc, opts) {
+  if (!snapshotLib) snapshotLib = require('./lib/snapshot');
+  return snapshotLib.renderSnapshot(doc, opts);
+}
 
-  read(args = {}) {
-    const { ws, topic } = resolveTopic(args);
-    const store = ws.store(topic);
-    const text = outline(store, {
-      dir: ws.dir,
-      name: `${ws.name} / ${topic}`,
-      file: path.join(ws.dir, `${topic}.canvas`),
-      full: !!args.full,
-      kinds: Array.isArray(args.kinds) && args.kinds.length ? args.kinds : null,
-      statuses: Array.isArray(args.status) && args.status.length ? args.status : null,
-    });
-    if (!args.images) return text;
-    // screenshots of the cards the outline shows, inline, so any agent can see them
-    const kinds = Array.isArray(args.kinds) && args.kinds.length ? args.kinds : null;
-    const statuses = Array.isArray(args.status) && args.status.length ? args.status : null;
-    const rels = [];
-    for (const n of [...store.nodes].sort((a, b) => a.y - b.y || a.x - b.x)) {
-      const k = C.kindOf(n);
-      if (kinds && !kinds.includes(k) && !(k === 'image' && kinds.includes('image'))) continue;
-      if (statuses && !statuses.includes((n.vice || {}).status)) continue;
-      if (k === 'image') rels.push(n.file);
-      for (const p of (n.vice && Array.isArray(n.vice.images) ? n.vice.images : [])) rels.push(p);
-    }
-    const content = [{ type: 'text', text }];
-    let skipped = 0;
-    for (const rel of rels) {
-      if (content.length > MAX_INLINE_IMAGES) {
-        skipped++;
-        continue;
-      }
-      try {
-        const abs = ws.resolveAsset(rel);
-        const ext = path.extname(abs).slice(1).toLowerCase();
-        if (!MIME[ext] || ext === 'svg' || fs.statSync(abs).size > MAX_INLINE_IMAGE_BYTES) {
-          skipped++;
-          continue;
-        }
-        content.push({ type: 'text', text: `Image ${rel}:` }, { type: 'image', data: fs.readFileSync(abs).toString('base64'), mimeType: MIME[ext] });
-      } catch {
-        skipped++;
-      }
-    }
-    if (skipped) content.push({ type: 'text', text: `${skipped} more image(s) not inlined (too many or too large); open them by path.` });
-    return { content };
-  },
-
-  search(args = {}) {
-    const q = String(args.query || '').trim().toLowerCase();
-    if (q.length < 2) throw new Error('query needs at least 2 characters');
-    const out = [];
-    for (const ws of workspaces.values()) {
-      for (const t of ws.topicNames()) {
-        const store = ws.store(t);
-        for (const n of store.nodes) {
-          if (n.type === 'group') continue;
-          const k = C.kindOf(n);
-          if (args.kind && k !== args.kind) continue;
-          if (args.status && (n.vice || {}).status !== args.status) continue;
-          const hay = `${n.text || ''} ${n.url || ''} ${n.file || ''}`.toLowerCase();
-          if (!hay.includes(q)) continue;
-          out.push(`- ${ws.name}/${t} ${n.id} [${k}${(n.vice || {}).status ? ' ' + n.vice.status : ''}]: ${clip(oneLine(n.text || n.url || n.file), 160)}`);
-          if (out.length >= 50) break;
-        }
-      }
-    }
-    return out.length ? out.join('\n') : 'No matches.';
-  },
-
-  add(args = {}, meta = {}) {
-    const list = Array.isArray(args.cards) ? args.cards : [args];
-    if (!list.length) throw new Error('cards is empty');
-    if (list.length > MAX_BATCH) throw new Error(`At most ${MAX_BATCH} cards per call`);
-    if (!Array.isArray(args.cards) && !args.kind) throw new Error('kind is required (note, bug, task or link)');
-    const r = resolveTopic(args, { mustExist: false });
-    const ws = r.ws;
-    let topic = r.topic;
-    let created = false;
-    if (!topic) {
-      topic = ws.createTopic(r.name, 'blank');
-      created = true;
-    }
-    assertWritable(ws);
-    const store = ws.store(topic);
-    const ops = [];
-    const added = [];
-    for (const card of list) {
-      const one = buildCard(ws, topic, store, { ...card, topic: undefined }, ops);
-      added.push(one);
-    }
-    store.apply(ops, agentActor(meta), { label: added.length > 1 ? `Add ${added.length} cards` : `Add ${added[0].kind}` });
-    for (const a of added) noteAgentChange(ws, topic, meta, `Added ${a.kind}`, C.titleOf(a.node));
-    if (added.length === 1) {
-      const a = added[0];
-      return `Added ${a.kind} ${a.node.id} to ${ws.name}/${topic}${a.group ? ` in "${a.group.label}"` : ''}${created ? ' (new topic)' : ''}.`;
-    }
-    return `Added ${added.length} cards to ${ws.name}/${topic}${created ? ' (new topic)' : ''}:\n` + added.map((a) => `- ${a.kind} ${a.node.id}: ${clip(C.titleOf(a.node), 80)}`).join('\n');
-  },
-
-  update(args = {}, meta = {}) {
-    const { ws, topic } = resolveTopic(args);
-    assertWritable(ws);
-    const store = ws.store(topic);
-    const n = store.node(String(args.id || ''));
-    if (!n) throw new Error(`No card ${args.id} in ${topic}`);
-    const kind = C.kindOf(n);
-    const patch = {};
-    const changes = [];
-    if (args.text != null || args.append != null) {
-      if (n.type !== 'text') throw new Error(`A ${kind} card has no text`);
-      patch.text = args.text != null ? String(args.text) : `${n.text || ''}\n\n${String(args.append)}`.trim();
-      changes.push('text');
-    }
-    const vf = {};
-    for (const k of ['status', 'severity', 'assignee', 'due']) if (args[k] != null) vf[k] = args[k];
-    if (Object.keys(vf).length) {
-      const fields = viceFields(vf, kind);
-      delete fields.kind;
-      if (args.status == null) delete fields.status;
-      patch.vice = fields;
-      changes.push(...Object.keys(vf).map((k) => `${k} ${vf[k]}`));
-    }
-    const ops = [];
-    if (args.group) {
-      const g = findGroup(store, args.group);
-      const others = store.nodes.filter((x) => x.id !== n.id);
-      const pos = place(others, { width: n.width, height: n.height, group: g });
-      patch.x = pos.x;
-      patch.y = pos.y;
-      if (pos.groupHeight) ops.push({ op: 'updateNode', id: g.id, patch: { height: pos.groupHeight } });
-      changes.push(`moved to ${g.label}`);
-    }
-    if (!changes.length) throw new Error('Nothing to change');
-    ops.unshift({ op: 'updateNode', id: n.id, patch });
-    store.apply(ops, agentActor(meta), { label: 'Update card' });
-    noteAgentChange(ws, topic, meta, `Updated ${kind}`, `${C.titleOf(store.node(n.id))}: ${changes.join(', ')}`);
-    return `Updated ${n.id}: ${changes.join(', ')}.`;
-  },
-
-  link(args = {}, meta = {}) {
-    const { ws, topic } = resolveTopic(args);
-    assertWritable(ws);
-    const store = ws.store(topic);
-    for (const id of [args.from, args.to]) if (!store.node(String(id || ''))) throw new Error(`No card ${id} in ${topic}`);
-    const edge = { fromNode: String(args.from), toNode: String(args.to) };
-    if (args.label) edge.label = String(args.label).slice(0, 80);
-    const r = store.apply([{ op: 'addEdge', edge }], agentActor(meta), { label: 'Link cards' });
-    noteAgentChange(ws, topic, meta, 'Linked cards', `${C.titleOf(store.node(edge.fromNode))} → ${C.titleOf(store.node(edge.toNode))}`);
-    return `Linked ${args.from} -> ${args.to} (${r.results[0]}).`;
-  },
-};
+const { TOOLS, tools, resolveTopic } = createTools({
+  workspaces,
+  personalId: PERSONAL_ID,
+  assertWritable: (ws) => assertWritable(ws),
+  note: (...a) => noteAgentChange(...a),
+  working: setWorking,
+  changes: changeLog,
+  snapshot: renderSnapshot,
+});
 
 for (const t of TOOLS) {
   vice.exports.handle(`tool:${t.name}`, async (_ctx, args = {}, meta = {}) => tools[t.name](args || {}, meta || {}));

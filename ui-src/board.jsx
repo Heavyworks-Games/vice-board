@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ReactFlow, Background, BackgroundVariant, Controls, MiniMap, ConnectionMode, MarkerType, SelectionMode, useReactFlow } from '@xyflow/react';
-import { BoardCtx, nodeTypes, kindOf, colorCss, AssetImg } from './nodes.jsx';
+import { BoardCtx, nodeTypes, kindOf, colorCss, AssetImg, STATUSES, KIND_LABEL, titleOf } from './nodes.jsx';
 import { api, readImage, toast } from './api.js';
 
 const CLIP_PREFIX = 'vice-board-cards:';
@@ -14,7 +14,10 @@ function childrenOf(nodes, group) {
   return nodes.filter((n) => n.id !== group.id && inside(n, group));
 }
 
-function toRFNodes(nodes, selected) {
+const archived = (n) => !!(n && n.vice && n.vice.archived);
+
+function toRFNodes(all, selected) {
+  const nodes = all.filter((n) => !archived(n)); // archived cards live in the page menu's Archived panel
   const groups = nodes.filter((n) => n.type === 'group');
   const counts = new Map(groups.map((g) => [g.id, childrenOf(nodes, g).filter((n) => n.type !== 'group').length]));
   return nodes.map((n) => ({
@@ -38,8 +41,9 @@ function facingSides(a, b) {
   return dy > 0 ? ['bottom', 'top'] : ['top', 'bottom'];
 }
 
-function toRFEdges(edges, selected, nodes = []) {
-  const byId = new Map(nodes.map((n) => [n.id, n]));
+function toRFEdges(all, selected, nodes = []) {
+  const byId = new Map(nodes.filter((n) => !archived(n)).map((n) => [n.id, n]));
+  const edges = nodes.length ? all.filter((e) => byId.has(e.fromNode) && byId.has(e.toNode)) : all;
   return edges.map((e) => {
     const [fs, ts] = facingSides(byId.get(e.fromNode), byId.get(e.toNode));
     const color = colorCss(e.color);
@@ -60,7 +64,7 @@ function toRFEdges(edges, selected, nodes = []) {
   });
 }
 
-export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = false }) {
+export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = false, touched = null }) {
   const rf = useReactFlow();
   const wrap = useRef(null);
   const [nodes, setNodes] = useState(() => toRFNodes(data.nodes, new Set()));
@@ -69,6 +73,8 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
   const [lightbox, setLightbox] = useState(null); // asset path
   const [search, setSearch] = useState(null); // { q, i } while the find bar is open
   const [ctxMenu, setCtxMenu] = useState(null); // { x, y, at: flow position, kind: 'pane'|'node'|'selection', ids }
+  const [commentsFor, setCommentsFor] = useState(null); // card id
+  const [flash, setFlash] = useState(() => new Set()); // cards an agent just changed
   const fileInput = useRef(null);
   const fileAt = useRef(null);
   const searchRef = useRef(null);
@@ -116,6 +122,17 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
       window.removeEventListener('wheel', close);
     };
   }, [ctxMenu]);
+
+  useEffect(() => {
+    if (!touched || !touched.ids || !touched.ids.length) return undefined;
+    setFlash((f) => new Set([...f, ...touched.ids]));
+    const t = setTimeout(() => setFlash((f) => {
+      const n = new Set(f);
+      for (const id of touched.ids) n.delete(id);
+      return n;
+    }), 1800);
+    return () => clearTimeout(t);
+  }, [touched]);
 
   // reveal a card (from the list view or "show on board")
   useEffect(() => {
@@ -183,7 +200,7 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
       patch: (id, patch) => send([{ op: 'updateNode', id, patch }], { label: 'Edit card' }),
       patchVice: (id, vice) => send([{ op: 'updateNode', id, patch: { vice } }], { label: 'Edit card' }),
       setKind: (id, kind) => {
-        const vice = kind === 'note' ? { kind: null, status: null, severity: null } : kind === 'bug' ? { kind: 'bug', status: 'open' } : { kind: 'task', status: 'todo' };
+        const vice = kind === 'note' ? { kind: null, status: null, severity: null } : { kind, status: STATUSES[kind][0], ...(kind === 'bug' ? {} : { severity: null }) };
         send([{ op: 'updateNode', id, patch: { vice } }], { label: 'Change kind' });
       },
       remove: (ids) => send([{ op: 'removeNodes', ids }], { label: 'Delete' }),
@@ -192,13 +209,23 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
       openUrl: (url) => api('openUrl', url).catch(() => {}),
       showAsset: (rel) => api('showAsset', ws.id, rel).catch(() => {}),
       openImage: (rel) => setLightbox(rel),
+      openFile: (file, line) => api('openFile', ws.id, file, line).catch(() => {}),
+      showFile: (file) => api('showFile', ws.id, file).catch(() => {}),
+      refreshSources: (ids) => api('refreshSources', ws.id, topic, ids).then((n) => n && toast('Marked as up to date.')).catch(() => {}),
+      openComments: (id) => setCommentsFor(id),
+      archive: (ids) => send(ids.map((id) => ({ op: 'updateNode', id, patch: { vice: { archived: true, archivedAt: Date.now() } } })), { label: 'Archive' }),
     }),
     [ws.id, topic, editingId, send] // eslint-disable-line react-hooks/exhaustive-deps
   );
 
   const selectedNodes = nodes.filter((n) => n.selected);
   const toolbarFor = !readOnly && !ctxMenu && !editingId && !dragRef.current && selectedNodes.length === 1 ? selectedNodes[0].id : null;
-  const ctxValue = useMemo(() => ({ ...ctx, toolbarFor }), [ctx, toolbarFor]);
+  const workingMap = useMemo(() => {
+    const m = new Map();
+    for (const w of data.working || []) for (const id of w.ids || []) m.set(id, w);
+    return m;
+  }, [data.working]);
+  const ctxValue = useMemo(() => ({ ...ctx, toolbarFor, stale: data.stale || {}, working: workingMap }), [ctx, toolbarFor, data.stale, workingMap]);
 
   // ------------------------------------------------------------------ creation helpers
 
@@ -234,11 +261,10 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
         const p = spot(300, 150);
         node = { id, type: 'link', url: extra.url, ...p, width: 300, height: 150 };
       } else {
-        const h = kind === 'note' ? 110 : 140;
+        const h = kind === 'note' ? 110 : 150;
         const p = spot(260, h);
         node = { id, type: 'text', text: extra.text || '', ...p, width: 260, height: h };
-        if (kind === 'bug') node.vice = { kind: 'bug', status: 'open' };
-        if (kind === 'task') node.vice = { kind: 'task', status: 'todo' };
+        if (STATUSES[kind]) node.vice = { kind, status: STATUSES[kind][0] };
       }
       setNodes((nds) => [...nds.map((n) => ({ ...n, selected: false })), ...toRFNodes([node], new Set([id]))]);
       send([{ op: 'addNode', node }], { label: `Add ${kind}` });
@@ -250,6 +276,17 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
     },
     [send] // eslint-disable-line react-hooks/exhaustive-deps
   );
+
+  const addFileCard = async (at) => {
+    const p = await ask({ title: 'Add a file card', placeholder: 'Path of a file (absolute, or relative to the project), e.g. Assets/Scripts/Order.cs:42', okLabel: 'Add' });
+    if (!p || !p.trim()) return;
+    const m = /^(.*?)(?::(\d+))?$/.exec(p.trim().replace(/^"|"$/g, ''));
+    const id = rid();
+    const c = at || viewCenter();
+    const node = { id, type: 'file', file: m[1].replace(/\\/g, '/'), x: Math.round(c.x - 160), y: Math.round(c.y - 40), width: 320, height: 80 };
+    if (m[2]) node.vice = { line: Number(m[2]) };
+    send([{ op: 'addNode', node }], { label: 'Add file' });
+  };
 
   const addImages = useCallback(
     async (files, at) => {
@@ -322,10 +359,13 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
   }, [current]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const shownNodes = useMemo(() => {
-    if (!matches.length) return nodes;
+    if (!matches.length && !flash.size) return nodes;
     const hit = new Set(matches);
-    return nodes.map((n) => (hit.has(n.id) ? { ...n, className: n.id === current ? 'match current' : 'match' } : n));
-  }, [nodes, matches, current]);
+    return nodes.map((n) => {
+      const cls = [hit.has(n.id) ? (n.id === current ? 'match current' : 'match') : '', flash.has(n.id) ? 'flash' : ''].filter(Boolean).join(' ');
+      return cls ? { ...n, className: cls } : n;
+    });
+  }, [nodes, matches, current, flash]);
 
   // ------------------------------------------------------------------ keyboard, paste, drop
 
@@ -572,10 +612,13 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
       item('Note', () => addCard('note', m.at)),
       item('Bug', () => addCard('bug', m.at)),
       item('Task', () => addCard('task', m.at)),
+      item('Decision', () => addCard('decision', m.at)),
+      item('Spec', () => addCard('spec', m.at)),
       item('Image…', () => {
         fileAt.current = m.at;
         fileInput.current && fileInput.current.click();
       }),
+      item('File…', () => addFileCard(m.at)),
       item('Link…', async () => {
         const url = await ask({ title: 'Add a link', placeholder: 'https://…', okLabel: 'Add' });
         if (url && /^https?:\/\//i.test(url.trim())) addCard('link', m.at, { url: url.trim() });
@@ -593,11 +636,14 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
         item('Note', () => addCard('note', m.at)),
         item('Bug', () => addCard('bug', m.at)),
         item('Task', () => addCard('task', m.at)),
+        item('Decision', () => addCard('decision', m.at)),
+        item('Spec', () => addCard('spec', m.at)),
         item('Group', () => addCard('group', m.at)),
         item('Image…', () => {
           fileAt.current = m.at;
           fileInput.current && fileInput.current.click();
         }),
+        item('File…', () => addFileCard(m.at)),
         item('Link…', async () => {
           const url = await ask({ title: 'Add a link', placeholder: 'https://…', okLabel: 'Add' });
           if (url && /^https?:\/\//i.test(url.trim())) addCard('link', m.at, { url: url.trim() });
@@ -608,20 +654,19 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
       if (node.type === 'text' && !readOnly) items.push(item('Edit text', () => setEditingId(node.id)));
       if (k === 'image') items.push(item('Open image', () => setLightbox(node.file)), item('Show in folder', () => ctx.showAsset(node.file)));
       if (k === 'link') items.push(item('Open link', () => ctx.openUrl(node.url)));
+      if (k === 'file') items.push(item('Open file', () => ctx.openFile(node.file, node.vice && node.vice.line)), item('Show in folder', () => ctx.showFile(node.file)));
+      if (node.type !== 'group') items.push(item(`Comments${node.vice && node.vice.comments && node.vice.comments.length ? ` (${node.vice.comments.length})` : ''}…`, () => setCommentsFor(node.id)));
+      if (data.stale && data.stale[node.id] && !readOnly) items.push(item('Mark as up to date', () => ctx.refreshSources([node.id])));
       if (node.type === 'text' && !readOnly) {
         items.push(<div key="s1" className="menu-sep" />);
-        for (const [kk, label] of [
-          ['note', 'Turn into note'],
-          ['bug', 'Turn into bug'],
-          ['task', 'Turn into task'],
-        ])
-          if (kk !== k) items.push(item(label, () => ctx.setKind(node.id, kk)));
+        for (const kk of ['note', 'bug', 'task', 'decision', 'spec']) if (kk !== k) items.push(item(`Turn into ${KIND_LABEL[kk].toLowerCase()}`, () => ctx.setKind(node.id, kk)));
       }
       if (!readOnly) {
         items.push(
           <div key="s2" className="menu-sep" />,
           item('Duplicate', () => duplicate([node.id])),
           item('Bring to front', () => send([{ op: 'toFront', ids: [node.id] }], { label: 'Bring to front' })),
+          item('Archive', () => ctx.archive([node.id])),
           item('Delete', () => send([{ op: 'removeNodes', ids: [node.id] }], { label: 'Delete' }), 'danger')
         );
       }
@@ -632,6 +677,7 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
         items.push(
           item('Duplicate', () => duplicate(m.ids)),
           item('Bring to front', () => send([{ op: 'toFront', ids: m.ids }], { label: 'Bring to front' })),
+          item('Archive', () => ctx.archive(m.ids)),
           item('Delete', () => send([{ op: 'removeNodes', ids: m.ids }], { label: 'Delete' }), 'danger')
         );
       }
@@ -672,6 +718,19 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
         }}
       >
         {renderMenu()}
+        {commentsFor && (
+          <Comments
+            node={data.nodes.find((n) => n.id === commentsFor)}
+            readOnly={readOnly}
+            onClose={() => setCommentsFor(null)}
+            onAdd={(text) => {
+              const n = dataRef.current.nodes.find((x) => x.id === commentsFor);
+              if (!n) return;
+              const list = n.vice && Array.isArray(n.vice.comments) ? n.vice.comments : [];
+              send([{ op: 'updateNode', id: n.id, patch: { vice: { comments: [...list, { id: rid().slice(0, 8), by: { kind: 'user' }, text, at: Date.now() }].slice(-50) } } }], { label: 'Comment' });
+            }}
+          />
+        )}
         <input
           ref={fileInput}
           type="file"
@@ -759,5 +818,58 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
         </ReactFlow>
       </div>
     </BoardCtx.Provider>
+  );
+}
+
+function Comments({ node, readOnly, onClose, onAdd }) {
+  const [text, setText] = useState('');
+  if (!node) return null;
+  const list = node.vice && Array.isArray(node.vice.comments) ? node.vice.comments : [];
+  const who = (c) => (c.by && c.by.kind === 'agent' ? (c.by.agent === 'claude' ? 'Claude' : c.by.agent === 'codex' ? 'Codex' : c.by.agent || 'AI') : 'You');
+  const send = () => {
+    const t = text.trim();
+    if (!t) return;
+    onAdd(t);
+    setText('');
+  };
+  return (
+    <aside className="comments-panel nodrag" onKeyDown={(e) => e.stopPropagation()} onMouseDown={(e) => e.stopPropagation()}>
+      <header>
+        <span className="cp-title" title={titleOf(node)}>
+          {titleOf(node) || 'Card'}
+        </span>
+        <button className="find-close" title="Close" onClick={onClose}>
+          ×
+        </button>
+      </header>
+      <div className="cp-list">
+        {list.length === 0 && <p className="cp-empty">No comments yet. Comments are visible to AI agents (board_read) and they can reply.</p>}
+        {list.map((c) => (
+          <div key={c.id || c.at} className={`cp-item ${c.by && c.by.kind === 'agent' ? 'agent' : ''}`}>
+            <div className="cp-meta">
+              <b>{who(c)}</b> · {new Date(c.at).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+            </div>
+            <div className="cp-text">{c.text}</div>
+          </div>
+        ))}
+      </div>
+      {!readOnly && (
+        <div className="cp-new">
+          <textarea
+            autoFocus
+            value={text}
+            placeholder="Write a comment… (Ctrl+Enter)"
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) send();
+              if (e.key === 'Escape') onClose();
+            }}
+          />
+          <button className="btn primary" disabled={!text.trim()} onClick={send}>
+            Comment
+          </button>
+        </div>
+      )}
+    </aside>
   );
 }

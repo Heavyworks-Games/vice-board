@@ -7,8 +7,30 @@ export const BoardCtx = createContext(null);
 export const useBoard = () => useContext(BoardCtx);
 
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i;
-export const STATUSES = { bug: ['open', 'fixed', 'wontfix'], task: ['todo', 'doing', 'done'] };
-export const STATUS_LABEL = { open: 'Open', fixed: 'Fixed', wontfix: "Won't fix", todo: 'To do', doing: 'Doing', done: 'Done' };
+export const STATUSES = {
+  bug: ['open', 'fixed', 'wontfix'],
+  task: ['todo', 'doing', 'done'],
+  decision: ['proposed', 'accepted', 'rejected', 'superseded'],
+  spec: ['draft', 'review', 'final'],
+};
+export const STATUS_LABEL = {
+  open: 'Open',
+  fixed: 'Fixed',
+  wontfix: "Won't fix",
+  todo: 'To do',
+  doing: 'Doing',
+  done: 'Done',
+  proposed: 'Proposed',
+  accepted: 'Accepted',
+  rejected: 'Rejected',
+  superseded: 'Superseded',
+  draft: 'Draft',
+  review: 'In review',
+  final: 'Final',
+};
+/** Text-card kinds that carry a status. */
+export const TRACKED = ['bug', 'task', 'decision', 'spec'];
+export const KIND_LABEL = { note: 'Note', bug: 'Bug', task: 'Task', decision: 'Decision', spec: 'Spec', link: 'Link', image: 'Image', file: 'File', group: 'Group' };
 export const SEVERITIES = ['low', 'normal', 'high', 'critical'];
 // JSON Canvas preset colors 1-6
 export const COLORS = [
@@ -26,7 +48,7 @@ export function kindOf(n) {
   if (n.type === 'link') return 'link';
   if (n.type === 'file') return IMAGE_EXT.test(n.file || '') ? 'image' : 'file';
   const k = n.vice && n.vice.kind;
-  return k === 'bug' || k === 'task' ? k : 'note';
+  return TRACKED.includes(k) ? k : 'note';
 }
 
 export function titleOf(n) {
@@ -39,6 +61,27 @@ export function titleOf(n) {
     .map((l) => l.trim())
     .find(Boolean);
   return (line || 'Untitled').replace(/^(#{1,6}\s+|[-*+]\s+(\[[ xX]\]\s+)?|\d+[.)]\s+)/, '');
+}
+
+/**
+ * Scrollable text inside a card: plain wheel scrolls the text while it can scroll that way, else
+ * the board pans; Ctrl / Cmd + wheel always zooms the board (React Flow's "nowheel" would block it).
+ */
+function useWheelPassthrough(ref) {
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return undefined;
+    const onWheel = (e) => {
+      if (e.ctrlKey || e.metaKey) return; // let React Flow zoom
+      const down = e.deltaY > 0;
+      const right = e.deltaX > 0;
+      const canY = el.scrollHeight > el.clientHeight + 1 && (down ? el.scrollTop + el.clientHeight < el.scrollHeight - 1 : el.scrollTop > 0);
+      const canX = el.scrollWidth > el.clientWidth + 1 && (right ? el.scrollLeft + el.clientWidth < el.scrollWidth - 1 : el.scrollLeft > 0);
+      if ((e.deltaY && canY) || (e.deltaX && canX)) e.stopPropagation(); // the text scrolls natively
+    };
+    el.addEventListener('wheel', onWheel, { passive: true });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [ref]);
 }
 
 export function colorCss(c) {
@@ -80,9 +123,9 @@ function Toolbar({ id, node }) {
     <NodeToolbar isVisible={ctx.toolbarFor === id} position={Position.Top} offset={10} className="node-toolbar nodrag">
       {node.type === 'text' && (
         <div className="tb-seg" role="group" aria-label="Card kind">
-          {['note', 'bug', 'task'].map((k) => (
+          {['note', 'bug', 'task', 'decision', 'spec'].map((k) => (
             <button key={k} className={kind === k ? 'on' : ''} onClick={() => ctx.setKind(id, k)}>
-              {k === 'note' ? 'Note' : k === 'bug' ? 'Bug' : 'Task'}
+              {KIND_LABEL[k]}
             </button>
           ))}
         </div>
@@ -97,6 +140,36 @@ function Toolbar({ id, node }) {
         Delete
       </button>
     </NodeToolbar>
+  );
+}
+
+/** "Claude is working on this", stale sources, comment count. */
+function Badges({ id, node }) {
+  const ctx = useBoard();
+  const w = ctx.working && ctx.working.get(id);
+  const stale = ctx.stale && ctx.stale[id];
+  const comments = node.vice && Array.isArray(node.vice.comments) ? node.vice.comments.length : 0;
+  if (!w && !stale && !comments) return null;
+  const who = w ? (w.agent === 'claude' ? 'Claude' : w.agent === 'codex' ? 'Codex' : w.agent === 'agy' ? 'AGY' : 'AI') : '';
+  return (
+    <div className="badges nodrag">
+      {w && (
+        <span className="badge working" title={w.note ? `${who}: ${w.note}` : `${who} is working on this`}>
+          <span className="pulse" />
+          {w.note ? `${who}: ${w.note}` : `${who} working…`}
+        </span>
+      )}
+      {stale && (
+        <button className="badge stale" title={`Needs an update: ${stale}. Click to mark it up to date.`} onClick={(e) => (e.stopPropagation(), ctx.refreshSources([id]))}>
+          Stale
+        </button>
+      )}
+      {comments > 0 && (
+        <button className="badge comments" title="Comments" onClick={(e) => (e.stopPropagation(), ctx.openComments(id))}>
+          💬 {comments}
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -116,6 +189,7 @@ function Editor({ id, initial }) {
   const ctx = useBoard();
   const [text, setText] = useState(initial);
   const ref = useRef(null);
+  useWheelPassthrough(ref);
   useEffect(() => {
     const el = ref.current;
     if (el) {
@@ -126,7 +200,7 @@ function Editor({ id, initial }) {
   return (
     <textarea
       ref={ref}
-      className="editor nodrag nowheel nopan"
+      className="editor nodrag nopan"
       value={text}
       placeholder="Write… (Markdown: # title, - list, - [ ] checkbox)"
       onChange={(e) => {
@@ -147,9 +221,12 @@ function Editor({ id, initial }) {
 
 function Markdown({ id, text }) {
   const ctx = useBoard();
+  const ref = useRef(null);
+  useWheelPassthrough(ref);
   return (
     <div
-      className="md nowheel"
+      ref={ref}
+      className="md"
       dangerouslySetInnerHTML={{ __html: renderMarkdown(text) || '<p class="empty">Double-click to write</p>' }}
       onClick={(e) => {
         const a = e.target.closest('a[data-ext]');
@@ -230,16 +307,17 @@ export function TextCard({ id, data, selected }) {
       <Resizer id={id} selected={selected && !editing} />
       <Toolbar id={id} node={n} />
       <Handles />
-      {(kind === 'bug' || kind === 'task') && (
+      {TRACKED.includes(kind) && (
         <div className="card-head">
-          <span className="kind-tag">{kind === 'bug' ? 'Bug' : 'Task'}</span>
+          <span className="kind-tag">{KIND_LABEL[kind]}</span>
           <StatusPill id={id} kind={kind} status={v.status} />
           {kind === 'bug' && v.severity && v.severity !== 'normal' && <span className={`sev sev-${v.severity}`}>{v.severity}</span>}
-          {kind === 'task' && v.assignee && <span className="assignee">@{v.assignee}</span>}
-          {kind === 'task' && v.due && <span className="due">{v.due}</span>}
+          {v.assignee && <span className="assignee">@{v.assignee}</span>}
+          {v.due && <span className="due">{v.due}</span>}
         </div>
       )}
       <AiMark id={id} node={n} />
+      <Badges id={id} node={n} />
       {editing ? <Editor id={id} initial={n.text || ''} /> : <Markdown id={id} text={n.text} />}
       {images.length > 0 && (
         <div className="thumbs">
@@ -254,10 +332,47 @@ export function TextCard({ id, data, selected }) {
   );
 }
 
+/** A code / doc file on the board: name, folder, line, caption; double-click opens it in the editor. */
+function FileCard({ id, n, selected }) {
+  const ctx = useBoard();
+  const v = n.vice || {};
+  const parts = String(n.file || '').split('/');
+  const name = parts.pop();
+  const folder = parts.slice(-3).join('/');
+  return (
+    <div
+      className={`card k-file ${v.seen === false ? 'ai' : ''} ${v.missing ? 'missing' : ''}`}
+      style={colorCss(n.color) ? { '--card-color': colorCss(n.color) } : undefined}
+      onDoubleClick={(e) => (e.stopPropagation(), ctx.openFile(n.file, v.line))}
+      title={`${n.file}${v.line ? ':' + v.line : ''} — double-click to open`}
+    >
+      <Resizer id={id} selected={selected} min={[160, 60]} />
+      <Toolbar id={id} node={n} />
+      <Handles />
+      <AiMark id={id} node={n} />
+      <Badges id={id} node={n} />
+      <div className="file-row">
+        <span className="file-icon" aria-hidden>
+          {(name.split('.').pop() || 'file').slice(0, 4)}
+        </span>
+        <div className="file-names">
+          <span className="file-name">
+            {name}
+            {v.line ? <span className="file-line">:{v.line}</span> : null}
+          </span>
+          {folder && <span className="file-folder">{folder}</span>}
+        </div>
+      </div>
+      {v.caption && <div className="file-caption">{v.caption}</div>}
+    </div>
+  );
+}
+
 export function ImageCard({ id, data, selected }) {
   const ctx = useBoard();
   const n = data.node;
   const isImg = IMAGE_EXT.test(n.file || '');
+  if (!isImg) return <FileCard id={id} n={n} selected={selected} />;
   return (
     <div
       className={`card k-image ${(n.vice || {}).seen === false ? 'ai' : ''}`}
@@ -268,6 +383,7 @@ export function ImageCard({ id, data, selected }) {
       <Toolbar id={id} node={n} />
       <Handles />
       <AiMark id={id} node={n} />
+      <Badges id={id} node={n} />
       {isImg ? <AssetImg rel={n.file} className="image" alt={n.file} /> : <div className="file-card">{(n.file || '').split('/').pop()}</div>}
     </div>
   );
@@ -288,6 +404,7 @@ export function LinkCard({ id, data, selected }) {
       <Toolbar id={id} node={n} />
       <Handles />
       <AiMark id={id} node={n} />
+      <Badges id={id} node={n} />
       <div className="link-host">{host}</div>
       <button className="link-url nodrag" onClick={(e) => (e.stopPropagation(), ctx.openUrl(n.url))} title="Open in browser">
         {n.url}

@@ -136,6 +136,7 @@ function App() {
   const [data, setData] = useState(null);
   const [view, setView] = useState('canvas');
   const [modal, setModal] = useState(null);
+  const [touched, setTouched] = useState(null); // { ids } an agent just changed (flash on the board)
   const [toastMsg, setToastMsg] = useState(null);
   const [focusId, setFocusId] = useState(null);
   const [renaming, setRenaming] = useState(false);
@@ -241,6 +242,14 @@ function App() {
       }),
       on('features', later),
       on('focus-topic', (p) => openTopic(p.workspaceId, p.topic)),
+      on('working', (p) => {
+        const s = selRef.current;
+        if (s && p.workspaceId === s.workspaceId && p.topic === s.topic) setData((d) => (d ? { ...d, working: p.items } : d));
+      }),
+      on('agent-touch', (p) => {
+        const s = selRef.current;
+        if (s && p.workspaceId === s.workspaceId && p.topic === s.topic) setTouched({ ids: p.ids, at: Date.now() });
+      }),
     ];
     return () => offs.forEach((f) => f && f());
   }, [refresh, openTopic]);
@@ -346,6 +355,9 @@ function App() {
   function renderModals() {
     return (
       <>
+        {modal && modal.kind === 'archived' && (
+          <ArchivedModal ws={modal.workspace} topic={modal.topic} readOnly={readOnly} onClose={() => setModal(null)} />
+        )}
         {modal && modal.kind === 'new' && (
           <NewTopicModal
             workspace={modal.workspace}
@@ -788,6 +800,15 @@ function App() {
                         role="menuitem"
                         onClick={() => {
                           setMenuOpen(false);
+                          setModal({ kind: 'archived', workspace: ws, topic: sel.topic });
+                        }}
+                      >
+                        Archived cards{data.nodes.some((n) => n.vice && n.vice.archived) ? ` (${data.nodes.filter((n) => n.vice && n.vice.archived).length})` : ''}…
+                      </button>
+                      <button
+                        role="menuitem"
+                        onClick={() => {
+                          setMenuOpen(false);
                           api('openFolder', ws.id).catch(() => {});
                         }}
                       >
@@ -812,7 +833,7 @@ function App() {
             {data.loadError && <div className="warn-bar">This file was changed outside Board and can't be read right now ({data.loadError}). Showing the last good version.</div>}
             {view === 'canvas' ? (
               <ReactFlowProvider key={`${ws.id}/${sel.topic}`}>
-                <Board ws={ws} topic={sel.topic} data={data} ask={ask} focusId={focusId} onFocused={() => setFocusId(null)} readOnly={readOnly} />
+                <Board ws={ws} topic={sel.topic} data={data} ask={ask} focusId={focusId} onFocused={() => setFocusId(null)} readOnly={readOnly} touched={touched} />
               </ReactFlowProvider>
             ) : (
               <ListView
@@ -835,3 +856,70 @@ function App() {
 }
 
 createRoot(document.getElementById('root')).render(<App />);
+
+/** Archived cards of a page: restore them, or delete them for good. */
+function ArchivedModal({ ws, topic, readOnly, onClose }) {
+  const [list, setList] = useState(null);
+  const load = useCallback(() => api('archived', ws.id, topic).then(setList).catch(() => setList([])), [ws.id, topic]);
+  useEffect(() => {
+    load();
+  }, [load]);
+  const restore = async (ids) => {
+    await api('apply', ws.id, topic, ids.map((id) => ({ op: 'updateNode', id, patch: { vice: { archived: null, archivedAt: null } } })), { label: 'Restore' }).catch(() => {});
+    load();
+  };
+  const destroy = async (ids) => {
+    const n = await api('deleteArchived', ws.id, topic, ids).catch(() => 0);
+    if (n) toast(`Deleted ${n} card${n === 1 ? '' : 's'} for good.`);
+    load();
+  };
+  return (
+    <div className="modal-back" onMouseDown={onClose}>
+      <div className="modal archived-modal" onMouseDown={(e) => e.stopPropagation()} onKeyDown={(e) => e.key === 'Escape' && onClose()}>
+        <h2>Archived cards</h2>
+        <p className="muted">Archived cards are hidden from the board. AI agents archive instead of deleting; you decide what goes for good.</p>
+        {list === null ? (
+          <p className="muted">Loading…</p>
+        ) : list.length === 0 ? (
+          <p className="muted">Nothing archived on this page.</p>
+        ) : (
+          <ul className="archived-list">
+            {list.map((a) => (
+              <li key={a.id}>
+                <span className={`kind-dot k-${a.kind}`} />
+                <span className="arch-title">{a.title || a.kind}</span>
+                <span className="arch-meta">{a.by && a.by.kind === 'agent' ? (a.by.agent || 'AI') : 'you'}{a.archivedAt ? ` · ${new Date(a.archivedAt).toLocaleDateString()}` : ''}</span>
+                {!readOnly && (
+                  <>
+                    <button className="btn" onClick={() => restore([a.id])}>
+                      Restore
+                    </button>
+                    <button className="btn danger" onClick={() => destroy([a.id])}>
+                      Delete
+                    </button>
+                  </>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+        <div className="buttons">
+          {!readOnly && list && list.length > 1 && (
+            <>
+              <button className="btn" onClick={() => restore(list.map((a) => a.id))}>
+                Restore all
+              </button>
+              <button className="btn danger" onClick={() => destroy(list.map((a) => a.id))}>
+                Delete all for good
+              </button>
+            </>
+          )}
+          <span className="grow" />
+          <button className="btn primary" onClick={onClose}>
+            Done
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
