@@ -2,6 +2,7 @@
   "name": "vice-board",
   "version": "0.1.0",
   "private": true,
+  "license": "UNLICENSED",
   "description": "Board module for Vice: design boards, bugs and tasks for people and AI agents.",
   "author": "HeavyWorks Games",
   "main": "backend.js",
