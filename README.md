@@ -9,7 +9,12 @@ agents (Claude Code, Codex, Antigravity) work on the same boards.
   press **N** / **B** / **T** for a new note / bug / task.
 - **Bugs and tasks** have a status (open / fixed / won't fix, to do / doing / done), severity,
   assignee and due date. The **List** view shows them as a table you can filter and edit.
-- **Templates:** Game Design Document, Bug bash, Playtest session, Sprint tasks.
+- **Cards view (Trello-style):** every column (group) of a page becomes a list. **+ Add a card** at
+  the bottom of a list (Enter adds and keeps the box open for the next one), drag cards between
+  lists and up / down, rename lists, add lists. A task dropped in **To do** / **Doing** / **Done**
+  takes that status. It is the same page as the canvas: switch with **Board / Cards / List**.
+- **Templates:** Task board (To do / Doing / Done, opens as cards), Game Design Document, Bug bash,
+  Playtest session.
 - **Find** on a board (**Ctrl+F**), **copy / paste** cards between boards with their images
   (**Ctrl+C** / **Ctrl+V**, **Ctrl+D** duplicates), full-size image preview, and **Copy as Markdown**
   to paste a board into Discord or a document.
@@ -28,7 +33,8 @@ agents (Claude Code, Codex, Antigravity) work on the same boards.
 
 1. Install from Vice's Module Library and open **Board**. You start in the **Hub**: every project
    as a card with its pages, open bugs / tasks and who is in it.
-2. **New project** creates a project inside Vice; **Add game folder** uses a game project (its
+2. **New project** creates a project inside Vice that starts with a **Tasks** page: To do, Doing and
+   Done lists in the Cards view. **Add game folder** uses a game project (its
    pages go to `<project>/vice-board/`) or any folder that already holds `.canvas` files.
 3. In a project, the left side lists its **pages** (GDD, Bugs, Bugs 2, …): **+** adds a page from
    a template; double-click a page to rename it; right-click or **⋯** to rename, duplicate or move
@@ -51,6 +57,9 @@ agents (Claude Code, Codex, Antigravity) work on the same boards.
 | See a screenshot full size | Double-click an image, or click a bug's thumbnail |
 | Copy as Markdown, undo all AI changes, open folder, trash | The **⋯** menu in the board header |
 | Move a group | Drag its empty area: the cards inside move with it |
+| Cards view: add a card | **+ Add a card** under a list; **Enter** adds, **Shift+Enter** new line, **Esc** closes |
+| Cards view: move a card | Drag it to another list or another place in its list |
+| Cards view: edit, archive | Click a card to edit it; hover it for **↗** (show on the board) and **⌫** (archive) |
 
 Deleting a board moves its file to `vice-board/.trash/`; nothing is deleted from disk.
 

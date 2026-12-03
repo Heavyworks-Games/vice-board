@@ -8,6 +8,7 @@ import { Board } from './board.jsx';
 import { ListView } from './list.jsx';
 import { ShareModal, SharingModal, JoinModal, People, statusLabel } from './share.jsx';
 import { Hub } from './hub.jsx';
+import { CardsView } from './cards.jsx';
 
 // Last page opened per project (per viewer convenience; never required)
 const LAST_PAGES_KEY = 'vice-board:last-pages';
@@ -26,6 +27,27 @@ function writeLastPage(wsId, topic) {
   }
 }
 
+// View picked per page (Board / Cards / List); a page's own default (task boards: Cards) otherwise
+const PAGE_VIEWS_KEY = 'vice-board:page-views';
+const VIEWS = ['canvas', 'cards', 'list'];
+function pageView(wsId, topic) {
+  try {
+    const v = (JSON.parse(localStorage.getItem(PAGE_VIEWS_KEY) || '{}') || {})[`${wsId}/${topic}`];
+    return VIEWS.includes(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+function writePageView(wsId, topic, view) {
+  try {
+    const all = JSON.parse(localStorage.getItem(PAGE_VIEWS_KEY) || '{}') || {};
+    all[`${wsId}/${topic}`] = view;
+    localStorage.setItem(PAGE_VIEWS_KEY, JSON.stringify(all));
+  } catch {
+    /* storage unavailable */
+  }
+}
+
 const ICON = {
   note: 'M5 3h10l4 4v14H5z M15 3v4h4',
   bug: 'M8 9a4 4 0 0 1 8 0v6a4 4 0 0 1-8 0z M12 9v10 M4 13h4 M16 13h4 M5 8l3 2 M19 8l-3 2 M5 18l3-2 M19 18l-3-2',
@@ -39,6 +61,7 @@ const ICON = {
   folder: 'M3 6h7l2 2h9v11H3z',
   canvas: 'M4 4h7v7H4z M13 4h7v4h-7z M13 10h7v10h-7z M4 13h7v7H4z',
   list: 'M8 6h12 M8 12h12 M8 18h12 M4 6h.01 M4 12h.01 M4 18h.01',
+  cards: 'M4 4h4.5v16H4z M10.75 4h4.5v10h-4.5z M17.5 4H20v13h-2.5z',
   more: 'M5 12h.01 M12 12h.01 M19 12h.01',
   trash: 'M4 7h16 M9 7V4h6v3 M6 7l1 13h10l1-13',
   edit: 'M4 20h4L19 9l-4-4L4 16z',
@@ -238,6 +261,7 @@ function App() {
       setProjectId(workspaceId);
       setSel({ workspaceId, topic: d.topic });
       setData(d);
+      setView(pageView(workspaceId, d.topic) || (VIEWS.includes(d.view) ? d.view : 'canvas'));
       setRenaming(false);
       writeLastPage(workspaceId, d.topic);
     } catch {
@@ -354,6 +378,8 @@ function App() {
     const r = await api('createProject', name.trim()).catch(() => null);
     if (!r) return;
     await refresh();
+    // a new project starts on its task board (To do / Doing / Done lists)
+    if (r.topic) return openTopic(r.workspace.id, r.topic);
     setProjectId(r.workspace.id);
     setSel(null);
     setData(null);
@@ -705,7 +731,7 @@ function App() {
         {!sel || !data || !ws || sel.workspaceId !== project.id ? (
           <div className="welcome">
             <h1>{project.name}</h1>
-            <p>{project.topics.length ? 'Pick a page on the left.' : 'This project has no pages yet. Start with a template: a Game Design Document, a bug bash, a playtest or sprint tasks.'}</p>
+            <p>{project.topics.length ? 'Pick a page on the left.' : 'This project has no pages yet. Start with a template: a task board (To do / Doing / Done), a Game Design Document, a bug bash or a playtest.'}</p>
             <div className="welcome-actions">
               <button className="btn primary" onClick={() => setModal({ kind: 'new', workspace: project })}>
                 New page
@@ -769,14 +795,26 @@ function App() {
               </div>
               <div className="bar-tools">
                 <div className="seg">
-                  <button className={view === 'canvas' ? 'on' : ''} onClick={() => setView('canvas')} title="Canvas">
-                    <Icon name="canvas" /> Board
-                  </button>
-                  <button className={view === 'list' ? 'on' : ''} onClick={() => setView('list')} title="Bugs and tasks as a list">
-                    <Icon name="list" /> List
-                  </button>
+                  {[
+                    ['canvas', 'canvas', 'Board', 'Canvas'],
+                    ['cards', 'cards', 'Cards', 'Trello-style lists: each group is a list'],
+                    ['list', 'list', 'List', 'Bugs and tasks as a list'],
+                  ].map(([v, icon, label, title]) => (
+                    <button
+                      key={v}
+                      className={view === v ? 'on' : ''}
+                      onClick={() => {
+                        setView(v);
+                        writePageView(ws.id, sel.topic, v);
+                      }}
+                      title={title}
+                    >
+                      <Icon name={icon} /> {label}
+                    </button>
+                  ))}
                 </div>
-                <span className="sep" />
+                {view !== 'cards' && <span className="sep" />}
+                {view !== 'cards' && (
                 <fieldset className="tools-set" disabled={readOnly}>
                 <button className="tool" onClick={() => add('note')} title="Note (N)">
                   <Icon name="note" /> Note
@@ -816,6 +854,7 @@ function App() {
                   <Icon name="link" />
                 </button>
                 </fieldset>
+                )}
                 <span className="sep" />
                 <button className="tool" disabled={!data.canUndo || readOnly} onClick={() => api('undo', ws.id, sel.topic).catch(() => {})} title="Undo (Ctrl+Z)">
                   <Icon name="undo" />
@@ -904,6 +943,19 @@ function App() {
               <ReactFlowProvider key={`${ws.id}/${sel.topic}`}>
                 <Board ws={ws} topic={sel.topic} data={data} ask={ask} focusId={focusId} onFocused={() => setFocusId(null)} readOnly={readOnly} touched={touched} />
               </ReactFlowProvider>
+            ) : view === 'cards' ? (
+              <CardsView
+                key={`${ws.id}/${sel.topic}`}
+                ws={ws}
+                topic={sel.topic}
+                data={data}
+                readOnly={readOnly}
+                touched={touched}
+                onReveal={(id) => {
+                  setView('canvas');
+                  setFocusId(id);
+                }}
+              />
             ) : (
               <ListView
                 nodes={data.nodes}

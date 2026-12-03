@@ -161,6 +161,7 @@ function topicPayload(ws, topic, store, extra = {}) {
     shared: shareView(ws),
     stale: staleOf(ws, store),
     working: workingPayload(ws, topic).items,
+    view: store.meta().view || null, // the page's default view ('cards' for task boards)
     ...extra,
   };
 }
@@ -450,8 +451,11 @@ const api = {
     if (!r || r.canceled || !r.filePaths || !r.filePaths[0]) return { canceled: true };
     return { workspace: workspaceView(addWorkspaceFolder(r.filePaths[0])) };
   },
-  /** A project that lives in Vice (no game folder): <module data>/projects/<name>. */
-  createProject(name) {
+  /**
+   * A project that lives in Vice (no game folder): <module data>/projects/<name>. It starts with
+   * a "Tasks" page (To do / Doing / Done lists) unless opts.starter is false.
+   */
+  createProject(name, opts = {}) {
     const clean = String(name || '').trim().slice(0, 80);
     if (!clean) throw new Error('A project needs a name');
     const slug = clean.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'project';
@@ -459,10 +463,11 @@ const api = {
     const dir = path.join(vice.dataDir, 'projects', id);
     fs.mkdirSync(dir, { recursive: true });
     const ws = new Workspace({ id, name: clean, dir }, wsHooks());
+    const topic = opts && opts.starter === false ? null : ws.createTopic('Tasks', 'tasks');
     workspaces.set(id, ws);
     persistWorkspaces();
     safeSend('topics', { workspaceId: id });
-    return { workspace: workspaceView(ws) };
+    return { workspace: workspaceView(ws), topic };
   },
   renameProject(workspaceId, name) {
     const ws = getWs(workspaceId);

@@ -210,9 +210,19 @@ test('UI: paste cards from another workspace copies their images; markdown expor
 });
 
 test('projects that live in Vice; rename a project; duplicate a page', async () => {
-  const { workspace } = await call('createProject', 'Trailer ideas');
+  const { workspace, topic } = await call('createProject', 'Trailer ideas');
   assert.equal(workspace.name, 'Trailer ideas');
   assert.ok(workspace.dir.startsWith(path.join(vice.dataDir, 'projects')));
+  // a new project starts with a task board: To do / Doing / Done lists, opened as cards
+  assert.equal(topic, 'Tasks');
+  assert.deepEqual(workspace.topics.map((t) => t.name), ['Tasks']);
+  const tasks = await call('openTopic', workspace.id, 'Tasks');
+  assert.equal(tasks.view, 'cards');
+  assert.deepEqual(tasks.nodes.filter((n) => n.type === 'group').map((g) => g.label), ['To do', 'Doing', 'Done']);
+  const bare = await call('createProject', 'Empty', { starter: false });
+  assert.equal(bare.topic, null);
+  assert.equal(bare.workspace.topics.length, 0);
+  assert.equal((await call('openTopic', wsId, 'GDD')).view, null, 'other templates open on the canvas');
   await call('createTopic', workspace.id, 'Shots', 'blank');
   await call('apply', workspace.id, 'Shots', [{ op: 'addNode', node: { id: 's1', type: 'text', text: 'Sunset drive' } }]);
   assert.equal(await call('duplicateTopic', workspace.id, 'Shots'), 'Shots copy');

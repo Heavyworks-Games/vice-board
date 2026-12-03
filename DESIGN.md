@@ -70,6 +70,16 @@ Common `vice` fields: `createdAt`, `updatedAt`, `by` (`{ kind: "user" }` or
 - **Operations map 1:1 onto Yjs** (`Y.Map` of nodes and edges), so the `relay` module can sync
   them later without a data model change.
 
+## Views
+
+One page, three views of the same nodes: **Board** (the canvas), **Cards** (Trello-style lists:
+each top-level group is a list, its cards stacked top to bottom; `ui-src/lists.mjs`) and **List**
+(bugs and tasks as a table). The Cards view writes ordinary canvas ops: adding a card puts it
+below the list's last card and grows the group, moving restacks both lists in one column, and a
+task / bug takes the status its new list's name stands for (To do / Doing / Done, Fixed, …).
+A page's default view is `vice.view` in the file (the Task board template sets `cards`); the
+viewer's own pick per page is kept in localStorage.
+
 ## Agent tools (via Agent Tools)
 
 Short descriptions; compact outputs (text outlines, not raw JSON) to save tokens.
