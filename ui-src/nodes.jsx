@@ -107,6 +107,7 @@ function Resizer({ id, selected, min = [140, 60] }) {
   return (
     <NodeResizer
       isVisible={selected}
+      autoScale={false}
       minWidth={min[0]}
       minHeight={min[1]}
       lineClassName="rz-line"
@@ -296,39 +297,41 @@ export function TextCard({ id, data, selected }) {
   const color = colorCss(n.color);
   const images = Array.isArray(v.images) ? v.images : [];
   return (
-    <div
-      className={`card k-${kind} ${editing ? 'editing' : ''} ${v.seen === false ? 'ai' : ''} ${v.status ? 'st-' + v.status : ''}`}
-      style={color ? { '--card-color': color } : undefined}
-      onDoubleClick={(e) => {
-        e.stopPropagation();
-        ctx.startEditing(id);
-      }}
-    >
+    <>
       <Resizer id={id} selected={selected && !editing} />
       <Toolbar id={id} node={n} />
       <Handles />
-      {TRACKED.includes(kind) && (
-        <div className="card-head">
-          <span className="kind-tag">{KIND_LABEL[kind]}</span>
-          <StatusPill id={id} kind={kind} status={v.status} />
-          {kind === 'bug' && v.severity && v.severity !== 'normal' && <span className={`sev sev-${v.severity}`}>{v.severity}</span>}
-          {v.assignee && <span className="assignee">@{v.assignee}</span>}
-          {v.due && <span className="due">{v.due}</span>}
-        </div>
-      )}
-      <AiMark id={id} node={n} />
-      <Badges id={id} node={n} />
-      {editing ? <Editor id={id} initial={n.text || ''} /> : <Markdown id={id} text={n.text} />}
-      {images.length > 0 && (
-        <div className="thumbs">
-          {images.map((rel) => (
-            <button key={rel} className="thumb nodrag" title="Open" onClick={(e) => (e.stopPropagation(), ctx.openImage(rel))}>
-              <AssetImg rel={rel} className="thumb-img" />
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
+      <div
+        className={`card k-${kind} ${editing ? 'editing' : ''} ${v.seen === false ? 'ai' : ''} ${v.status ? 'st-' + v.status : ''}`}
+        style={color ? { '--card-color': color } : undefined}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          ctx.startEditing(id);
+        }}
+      >
+        {TRACKED.includes(kind) && (
+          <div className="card-head">
+            <span className="kind-tag">{KIND_LABEL[kind]}</span>
+            <StatusPill id={id} kind={kind} status={v.status} />
+            {kind === 'bug' && v.severity && v.severity !== 'normal' && <span className={`sev sev-${v.severity}`}>{v.severity}</span>}
+            {v.assignee && <span className="assignee">@{v.assignee}</span>}
+            {v.due && <span className="due">{v.due}</span>}
+          </div>
+        )}
+        <AiMark id={id} node={n} />
+        <Badges id={id} node={n} />
+        {editing ? <Editor id={id} initial={n.text || ''} /> : <Markdown id={id} text={n.text} />}
+        {images.length > 0 && (
+          <div className="thumbs">
+            {images.map((rel) => (
+              <button key={rel} className="thumb nodrag" title="Open" onClick={(e) => (e.stopPropagation(), ctx.openImage(rel))}>
+                <AssetImg rel={rel} className="thumb-img" />
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    </>
   );
 }
 
@@ -340,31 +343,33 @@ function FileCard({ id, n, selected }) {
   const name = parts.pop();
   const folder = parts.slice(-3).join('/');
   return (
-    <div
-      className={`card k-file ${v.seen === false ? 'ai' : ''} ${v.missing ? 'missing' : ''}`}
-      style={colorCss(n.color) ? { '--card-color': colorCss(n.color) } : undefined}
-      onDoubleClick={(e) => (e.stopPropagation(), ctx.openFile(n.file, v.line))}
-      title={`${n.file}${v.line ? ':' + v.line : ''} — double-click to open`}
-    >
+    <>
       <Resizer id={id} selected={selected} min={[160, 60]} />
       <Toolbar id={id} node={n} />
       <Handles />
-      <AiMark id={id} node={n} />
-      <Badges id={id} node={n} />
-      <div className="file-row">
-        <span className="file-icon" aria-hidden>
-          {(name.split('.').pop() || 'file').slice(0, 4)}
-        </span>
-        <div className="file-names">
-          <span className="file-name">
-            {name}
-            {v.line ? <span className="file-line">:{v.line}</span> : null}
+      <div
+        className={`card k-file ${v.seen === false ? 'ai' : ''} ${v.missing ? 'missing' : ''}`}
+        style={colorCss(n.color) ? { '--card-color': colorCss(n.color) } : undefined}
+        onDoubleClick={(e) => (e.stopPropagation(), ctx.openFile(n.file, v.line))}
+        title={`${n.file}${v.line ? ':' + v.line : ''} — double-click to open`}
+      >
+        <AiMark id={id} node={n} />
+        <Badges id={id} node={n} />
+        <div className="file-row">
+          <span className="file-icon" aria-hidden>
+            {(name.split('.').pop() || 'file').slice(0, 4)}
           </span>
-          {folder && <span className="file-folder">{folder}</span>}
+          <div className="file-names">
+            <span className="file-name">
+              {name}
+              {v.line ? <span className="file-line">:{v.line}</span> : null}
+            </span>
+            {folder && <span className="file-folder">{folder}</span>}
+          </div>
         </div>
+        {v.caption && <div className="file-caption">{v.caption}</div>}
       </div>
-      {v.caption && <div className="file-caption">{v.caption}</div>}
-    </div>
+    </>
   );
 }
 
@@ -374,18 +379,20 @@ export function ImageCard({ id, data, selected }) {
   const isImg = IMAGE_EXT.test(n.file || '');
   if (!isImg) return <FileCard id={id} n={n} selected={selected} />;
   return (
-    <div
-      className={`card k-image ${(n.vice || {}).seen === false ? 'ai' : ''}`}
-      onDoubleClick={(e) => (e.stopPropagation(), isImg ? ctx.openImage(n.file) : ctx.showAsset(n.file))}
-      title={`${n.file} — double-click to open`}
-    >
+    <>
       <Resizer id={id} selected={selected} min={[80, 60]} />
       <Toolbar id={id} node={n} />
       <Handles />
-      <AiMark id={id} node={n} />
-      <Badges id={id} node={n} />
-      {isImg ? <AssetImg rel={n.file} className="image" alt={n.file} /> : <div className="file-card">{(n.file || '').split('/').pop()}</div>}
-    </div>
+      <div
+        className={`card k-image ${(n.vice || {}).seen === false ? 'ai' : ''}`}
+        onDoubleClick={(e) => (e.stopPropagation(), isImg ? ctx.openImage(n.file) : ctx.showAsset(n.file))}
+        title={`${n.file} — double-click to open`}
+      >
+        <AiMark id={id} node={n} />
+        <Badges id={id} node={n} />
+        {isImg ? <AssetImg rel={n.file} className="image" alt={n.file} /> : <div className="file-card">{(n.file || '').split('/').pop()}</div>}
+      </div>
+    </>
   );
 }
 
@@ -399,17 +406,19 @@ export function LinkCard({ id, data, selected }) {
     /* keep raw */
   }
   return (
-    <div className={`card k-link ${(n.vice || {}).seen === false ? 'ai' : ''}`}>
+    <>
       <Resizer id={id} selected={selected} min={[160, 70]} />
       <Toolbar id={id} node={n} />
       <Handles />
-      <AiMark id={id} node={n} />
-      <Badges id={id} node={n} />
-      <div className="link-host">{host}</div>
-      <button className="link-url nodrag" onClick={(e) => (e.stopPropagation(), ctx.openUrl(n.url))} title="Open in browser">
-        {n.url}
-      </button>
-    </div>
+      <div className={`card k-link ${(n.vice || {}).seen === false ? 'ai' : ''}`}>
+        <AiMark id={id} node={n} />
+        <Badges id={id} node={n} />
+        <div className="link-host">{host}</div>
+        <button className="link-url nodrag" onClick={(e) => (e.stopPropagation(), ctx.openUrl(n.url))} title="Open in browser">
+          {n.url}
+        </button>
+      </div>
+    </>
   );
 }
 

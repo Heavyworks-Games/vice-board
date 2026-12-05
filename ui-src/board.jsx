@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ReactFlow, Background, BackgroundVariant, Controls, MiniMap, ConnectionMode, MarkerType, SelectionMode, useReactFlow } from '@xyflow/react';
+import { ReactFlow, Background, BackgroundVariant, Controls, MiniMap, ConnectionMode, MarkerType, SelectionMode, useReactFlow, useViewport } from '@xyflow/react';
 import { BoardCtx, nodeTypes, kindOf, colorCss, AssetImg, STATUSES, KIND_LABEL, titleOf } from './nodes.jsx';
 import { api, readImage, toast } from './api.js';
 
@@ -42,6 +42,21 @@ function facingSides(a, b) {
   const dy = b.y + b.height / 2 - (a.y + a.height / 2);
   if (Math.abs(dx) * 0.8 > Math.abs(dy)) return dx > 0 ? ['right', 'left'] : ['left', 'right'];
   return dy > 0 ? ['bottom', 'top'] : ['top', 'bottom'];
+}
+
+/**
+ * Keeps link dots and resize handles the same size on screen at any zoom: writes 1/zoom to
+ * --hz on the board (CSS multiplies sizes by it). Sets a style only when the zoom changes; the
+ * board itself never re-renders for it.
+ */
+function HandleScale({ target }) {
+  const { zoom } = useViewport();
+  useEffect(() => {
+    const el = target.current;
+    // capped: zoomed far out, the dots shrink a little instead of covering whole cards
+    if (el) el.style.setProperty('--hz', Math.min(2.2, Math.max(0.4, 1 / (zoom || 1))).toFixed(3));
+  }, [zoom, target]);
+  return null;
 }
 
 function toRFEdges(all, selected, nodes = []) {
@@ -884,7 +899,7 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
           onDelete={onDelete}
           onConnect={onConnect}
           onConnectEnd={onConnectEnd}
-          connectionRadius={36}
+          connectionRadius={60}
           onNodeDragStart={onNodeDragStart}
           onNodeDrag={onNodeDrag}
           onNodeDragStop={onNodeDragStop}
@@ -913,6 +928,7 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
           snapGrid={[10, 10]}
           attributionPosition="top-right"
         >
+          <HandleScale target={wrap} />
           <Background variant={BackgroundVariant.Dots} gap={22} size={1.2} />
           <Controls showInteractive={false} position="bottom-left" />
           <MiniMap pannable zoomable position="bottom-right" nodeColor={(n) => (n.type === 'group' ? 'transparent' : colorCss(n.data.node.color) || 'var(--mm-node)')} nodeStrokeColor={(n) => (n.type === 'group' ? 'var(--mm-group)' : 'transparent')} />

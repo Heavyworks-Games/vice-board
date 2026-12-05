@@ -470,19 +470,26 @@ button:disabled {
 .react-flow__edge-text {
   font-size: 11px;
 }
+/*
+ * Link dots and resize handles keep one size on screen at any zoom: --hz is 1/zoom (set by the
+ * board), so a size of N px * --hz is always N screen pixels. Big targets: a 14 px dot that
+ * starts a link anywhere in a ~44 px circle, 14 px resize corners, ~14 px wide resize edges.
+ */
 .react-flow__handle {
-  width: 9px;
-  height: 9px;
+  width: calc(14px * var(--hz, 1));
+  height: calc(14px * var(--hz, 1));
+  min-width: 0;
+  min-height: 0;
+  border-width: calc(2px * var(--hz, 1));
   opacity: 0;
-  transition: opacity 120ms ease;
+  transition: opacity 120ms ease, transform 120ms ease;
   /* above the resize border of a selected card, which runs right under the dots */
   z-index: 10;
 }
-/* the dot stays small, the area that starts a link is 25 px across */
 .react-flow__handle::before {
   content: '';
   position: absolute;
-  inset: -8px;
+  inset: calc(-15px * var(--hz, 1));
   border-radius: 50%;
 }
 .react-flow__node:hover .react-flow__handle,
@@ -490,15 +497,46 @@ button:disabled {
 .react-flow.connecting .react-flow__handle {
   opacity: 1;
 }
-.rz-line {
-  border-color: var(--accent) !important;
+/* hidden dots take no clicks (a card's edge drags the card until you point at the card) */
+.react-flow:not(.connecting) .react-flow__node:not(:hover):not(.selected) .react-flow__handle {
+  pointer-events: none;
+}
+.react-flow__handle:hover {
+  box-shadow: 0 0 0 calc(5px * var(--hz, 1)) color-mix(in srgb, var(--accent) 30%, transparent);
 }
 .rz-handle {
-  width: 8px !important;
-  height: 8px !important;
-  border-radius: 2px !important;
+  width: calc(14px * var(--hz, 1)) !important;
+  height: calc(14px * var(--hz, 1)) !important;
+  border-radius: calc(3px * var(--hz, 1)) !important;
   background: var(--bg) !important;
-  border: 1.5px solid var(--accent) !important;
+  border: calc(2px * var(--hz, 1)) solid var(--accent) !important;
+  z-index: 11;
+}
+.rz-handle::before {
+  content: '';
+  position: absolute;
+  inset: calc(-9px * var(--hz, 1));
+}
+/* resize edges: a 2 px line to see, a ~14 px band to grab */
+.react-flow__resize-control.line.rz-line {
+  border: 0 !important;
+  background: linear-gradient(var(--accent), var(--accent)) center / calc(2px * var(--hz, 1)) 100% no-repeat;
+}
+.react-flow__resize-control.line.rz-line.left,
+.react-flow__resize-control.line.rz-line.right {
+  width: calc(14px * var(--hz, 1));
+}
+.react-flow__resize-control.line.rz-line.top,
+.react-flow__resize-control.line.rz-line.bottom {
+  height: calc(14px * var(--hz, 1));
+  background-size: 100% calc(2px * var(--hz, 1));
+}
+/* right / bottom lines sit at 100%: centre them on the edge like the left / top ones */
+.react-flow__resize-control.line.rz-line.right {
+  transform: translate(-50%, 0);
+}
+.react-flow__resize-control.line.rz-line.bottom {
+  transform: translate(0, -50%);
 }
 
 /* cards */
