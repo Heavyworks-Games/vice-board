@@ -71,6 +71,7 @@ function toRFEdges(all, selected, nodes = []) {
 export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = false, touched = null }) {
   const rf = useReactFlow();
   const wrap = useRef(null);
+  const pointerRef = useRef(null); // last pointer position over the board (client px): pastes land there
   const [nodes, setNodes] = useState(() => toRFNodes(data.nodes, new Set()));
   const [edges, setEdges] = useState(() => toRFEdges(data.edges, new Set(), data.nodes));
   const [editingId, setEditingId] = useState(null);
@@ -233,21 +234,43 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
 
   // ------------------------------------------------------------------ creation helpers
 
+  /** Where new things go: the pointer when it is over the board, else the middle of the view. */
   const viewCenter = () => {
     const r = wrap.current.getBoundingClientRect();
+    const p = pointerRef.current;
+    if (p && p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom) return rf.screenToFlowPosition(p);
     return rf.screenToFlowPosition({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
   };
 
-  /** A free spot near (x, y) for a w x h card: nudge diagonally while it overlaps a card. */
+  /** The part of the board on screen, in board coordinates (a little inset from the edges). */
+  const visibleBounds = () => {
+    const r = wrap.current.getBoundingClientRect();
+    const a = rf.screenToFlowPosition({ x: r.left + 16, y: r.top + 16 });
+    const b = rf.screenToFlowPosition({ x: r.right - 16, y: r.bottom - 16 });
+    return { x: a.x, y: a.y, width: Math.max(0, b.x - a.x), height: Math.max(0, b.y - a.y) };
+  };
+
+  /**
+   * Top-left for a w x h card as near (x, y) as possible without covering a card, inside the
+   * visible part of the board (growing rings); no room there: right at (x, y). Same as the
+   * backend's nearFree, so new cards never land off screen.
+   */
   const freeSpot = (x, y, w, h) => {
     const cards = dataRef.current.nodes.filter((n) => n.type !== 'group');
-    let px = Math.round(x - w / 2);
-    let py = Math.round(y - h / 2);
-    for (let i = 0; i < 30 && cards.some((n) => px < n.x + n.width && px + w > n.x && py < n.y + n.height && py + h > n.y); i++) {
-      px += 30;
-      py += 30;
+    const vb = visibleBounds();
+    const step = 40;
+    const base = { x: Math.round(x - w / 2), y: Math.round(y - h / 2) };
+    const fits = (p) => w > vb.width || h > vb.height || (p.x >= vb.x && p.y >= vb.y && p.x + w <= vb.x + vb.width && p.y + h <= vb.y + vb.height);
+    const free = (p) => !cards.some((n) => p.x < n.x + n.width + 8 && p.x + w + 8 > n.x && p.y < n.y + n.height + 8 && p.y + h + 8 > n.y);
+    const reach = Math.ceil(Math.max(vb.width, vb.height) / step);
+    for (let r = 0; r <= reach; r++) {
+      const ring = [];
+      for (let dx = -r; dx <= r; dx++) for (let dy = -r; dy <= r; dy++) if (Math.max(Math.abs(dx), Math.abs(dy)) === r) ring.push({ x: base.x + dx * step, y: base.y + dy * step, d: dx * dx + dy * dy });
+      ring.sort((p, q) => p.d - q.d);
+      const hit = ring.find((p) => fits(p) && free(p));
+      if (hit) return { x: hit.x, y: hit.y };
     }
-    return { x: px, y: py };
+    return base;
   };
 
   const addCard = useCallback(
@@ -300,7 +323,8 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
         try {
           const img = await readImage(f);
           const c = at || viewCenter();
-          await api('addImage', ws.id, topic, img.base64, img.ext, { x: c.x + i * 40, y: c.y + i * 40 }, { width: img.width, height: img.height });
+          // bounds: the backend keeps it on screen (the nearest free spot the user can see)
+          await api('addImage', ws.id, topic, img.base64, img.ext, { x: c.x + i * 40, y: c.y + i * 40, bounds: visibleBounds() }, { width: img.width, height: img.height });
           i++;
         } catch {
           /* toast already shown */
@@ -771,6 +795,12 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
       <div
         className="board-wrap"
         ref={wrap}
+        onPointerMove={(e) => {
+          pointerRef.current = { x: e.clientX, y: e.clientY };
+        }}
+        onPointerLeave={() => {
+          pointerRef.current = null;
+        }}
         onDoubleClick={onPaneDoubleClick}
         onDragOver={(e) => {
           if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) {

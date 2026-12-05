@@ -10,7 +10,7 @@ const { ipcMain, dialog, shell, app } = require('electron');
 
 const C = require('./lib/canvas');
 const { summary } = require('./lib/outline');
-const { place, overlaps } = require('./lib/layout');
+const { place, nearFree, overlaps } = require('./lib/layout');
 const { createTools } = require('./lib/tools');
 const { ChangeLog } = require('./lib/changes');
 const { staleMap, record: recordSources } = require('./lib/sources');
@@ -507,7 +507,12 @@ const api = {
     const h = Math.max(60, Math.round(size.height ? (size.height * w) / (size.width || w) : w * 0.6));
     const store = ws.store(topic);
     let pos;
-    if (Number.isFinite(at.x) && Number.isFinite(at.y)) {
+    const b = at.bounds;
+    if (Number.isFinite(at.x) && Number.isFinite(at.y) && b && [b.x, b.y, b.width, b.height].every(Number.isFinite)) {
+      // pasted / dropped from the board: the free spot nearest that point that the user can see
+      // (it never lands off screen; a full view puts it right there, on top)
+      pos = nearFree(store.nodes, at.x, at.y, w, h, b);
+    } else if (Number.isFinite(at.x) && Number.isFinite(at.y)) {
       // where it was pasted / dropped, nudged until it covers no card
       pos = { x: Math.round(at.x - w / 2), y: Math.round(at.y - h / 2) };
       const cards = store.nodes.filter((n) => n.type !== 'group');
