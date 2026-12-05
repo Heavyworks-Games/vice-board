@@ -50,7 +50,8 @@ function toRFEdges(all, selected, nodes = []) {
   return edges.map((e) => {
     const [fs, ts] = facingSides(byId.get(e.fromNode), byId.get(e.toNode));
     const color = colorCss(e.color);
-    const marker = (on) => (on ? { type: MarkerType.ArrowClosed, width: 18, height: 18, ...(color ? { color } : {}) } : undefined);
+    // the arrowhead takes the line's colour (a theme variable unless the link has its own)
+    const marker = (on) => (on ? { type: MarkerType.ArrowClosed, width: 16, height: 16, color: color || 'var(--edge-stroke)' } : undefined);
     return {
       id: e.id,
       source: e.fromNode,
@@ -497,7 +498,7 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
   );
 
   // A link dropped anywhere on a card, not only on one of its four small dots, joins that card at
-  // the side nearest the pointer.
+  // the side nearest the pointer. Dropped on empty canvas: a menu there makes a new card, linked.
   const onConnectEnd = useCallback(
     (e, cs) => {
       if (cs.isValid || !cs.fromNode) return;
@@ -505,13 +506,25 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
       const el = document.elementFromPoint(pt.clientX, pt.clientY);
       const target = el && el.closest('.react-flow__node');
       const id = target && target.getAttribute('data-id');
+      if (!target && !readOnly && el && el.closest('.react-flow__pane') && wrap.current) {
+        const r = wrap.current.getBoundingClientRect();
+        setCtxMenu({
+          kind: 'connect',
+          ids: [],
+          x: pt.clientX - r.left,
+          y: pt.clientY - r.top,
+          at: rf.screenToFlowPosition({ x: pt.clientX, y: pt.clientY }),
+          from: { id: cs.fromNode.id, side: (cs.fromHandle && cs.fromHandle.id) || undefined, at: cs.from },
+        });
+        return;
+      }
       if (!id || id === cs.fromNode.id) return;
       const r = target.getBoundingClientRect();
       const d = { top: pt.clientY - r.top, bottom: r.bottom - pt.clientY, left: pt.clientX - r.left, right: r.right - pt.clientX };
       const toSide = Object.keys(d).reduce((a, b) => (d[b] < d[a] ? b : a));
       send([{ op: 'addEdge', edge: { fromNode: cs.fromNode.id, toNode: id, fromSide: (cs.fromHandle && cs.fromHandle.id) || undefined, toSide, toEnd: 'arrow' } }], { label: 'Link' });
     },
-    [send]
+    [send, readOnly, rf]
   );
 
   const onNodeDragStart = useCallback((_e, _node, dragged) => {
@@ -649,7 +662,27 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
       // inside a column: add cards there, then the group's own actions
       items.push(...addHere(), <div key="sg" className="menu-sep" />, <div key="hg" className="menu-title">{node.label || 'Group'}</div>);
     }
-    if (m.kind === 'pane') {
+    if (m.kind === 'connect' && m.from) {
+      // an arrow let go on empty canvas: the new card goes there, linked from where it started
+      const linkTo = (id) => {
+        if (!id) return;
+        send([{ op: 'addEdge', edge: { fromNode: m.from.id, toNode: id, fromSide: m.from.side, toEnd: 'arrow' } }], { label: 'Link' });
+      };
+      items.push(
+        <div key="h" className="menu-title">
+          New linked card
+        </div>,
+        item('Note', () => linkTo(addCard('note', m.at))),
+        item('Task', () => linkTo(addCard('task', m.at))),
+        item('Bug', () => linkTo(addCard('bug', m.at))),
+        item('Decision', () => linkTo(addCard('decision', m.at))),
+        item('Spec', () => linkTo(addCard('spec', m.at))),
+        item('Link…', async () => {
+          const url = await ask({ title: 'Add a link', placeholder: 'https://…', okLabel: 'Add' });
+          if (url && /^https?:\/\//i.test(url.trim())) linkTo(addCard('link', m.at, { url: url.trim() }));
+        })
+      );
+    } else if (m.kind === 'pane') {
       items.push(
         <div key="h" className="menu-title">
           Add here
@@ -705,10 +738,25 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
     }
     if (!items.length) return null;
     const maxY = wrap.current ? wrap.current.clientHeight - 20 : 600;
+    // while the "new linked card" menu is open, the arrow stays drawn from its card to the drop point
+    let pending = null;
+    if (m.kind === 'connect' && m.from && m.from.at && wrap.current) {
+      const r = wrap.current.getBoundingClientRect();
+      const s = rf.flowToScreenPosition(m.from.at);
+      pending = (
+        <svg className="pending-link" aria-hidden>
+          <line x1={s.x - r.left} y1={s.y - r.top} x2={m.x} y2={m.y} />
+          <circle cx={m.x} cy={m.y} r="4" />
+        </svg>
+      );
+    }
     return (
-      <div className="menu canvas-menu" role="menu" style={{ left: m.x, top: Math.min(m.y, maxY - items.length * 32) }} onMouseDown={(e) => e.stopPropagation()}>
-        {items}
-      </div>
+      <>
+        {pending}
+        <div className="menu canvas-menu" role="menu" style={{ left: m.x, top: Math.min(m.y, maxY - items.length * 32) }} onMouseDown={(e) => e.stopPropagation()}>
+          {items}
+        </div>
+      </>
     );
   };
 
