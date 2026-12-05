@@ -496,6 +496,24 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
     [send]
   );
 
+  // A link dropped anywhere on a card, not only on one of its four small dots, joins that card at
+  // the side nearest the pointer.
+  const onConnectEnd = useCallback(
+    (e, cs) => {
+      if (cs.isValid || !cs.fromNode) return;
+      const pt = 'changedTouches' in e && e.changedTouches.length ? e.changedTouches[0] : e;
+      const el = document.elementFromPoint(pt.clientX, pt.clientY);
+      const target = el && el.closest('.react-flow__node');
+      const id = target && target.getAttribute('data-id');
+      if (!id || id === cs.fromNode.id) return;
+      const r = target.getBoundingClientRect();
+      const d = { top: pt.clientY - r.top, bottom: r.bottom - pt.clientY, left: pt.clientX - r.left, right: r.right - pt.clientX };
+      const toSide = Object.keys(d).reduce((a, b) => (d[b] < d[a] ? b : a));
+      send([{ op: 'addEdge', edge: { fromNode: cs.fromNode.id, toNode: id, fromSide: (cs.fromHandle && cs.fromHandle.id) || undefined, toSide, toEnd: 'arrow' } }], { label: 'Link' });
+    },
+    [send]
+  );
+
   const onNodeDragStart = useCallback((_e, _node, dragged) => {
     const all = dataRef.current.nodes;
     const ids = new Set(dragged.map((n) => n.id));
@@ -787,6 +805,8 @@ export function Board({ ws, topic, data, ask, focusId, onFocused, readOnly = fal
           onEdgesChange={onEdgesChange}
           onDelete={onDelete}
           onConnect={onConnect}
+          onConnectEnd={onConnectEnd}
+          connectionRadius={36}
           onNodeDragStart={onNodeDragStart}
           onNodeDrag={onNodeDrag}
           onNodeDragStop={onNodeDragStop}

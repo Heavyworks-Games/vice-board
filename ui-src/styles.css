@@ -472,6 +472,15 @@ button:disabled {
   height: 9px;
   opacity: 0;
   transition: opacity 120ms ease;
+  /* above the resize border of a selected card, which runs right under the dots */
+  z-index: 10;
+}
+/* the dot stays small, the area that starts a link is 25 px across */
+.react-flow__handle::before {
+  content: '';
+  position: absolute;
+  inset: -8px;
+  border-radius: 50%;
 }
 .react-flow__node:hover .react-flow__handle,
 .react-flow__node.selected .react-flow__handle,
